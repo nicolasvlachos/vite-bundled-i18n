@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { analyze, generate, report } from '../../cli/commands';
+import { analyze, build, generate, installSkill, report } from '../../cli/commands';
 import type { CliConfig } from '../../cli/commands';
 
 let tmpDir: string;
@@ -126,6 +126,25 @@ describe('generate', () => {
       loading: 'Loading...',
     });
   });
+
+  it('writes scope-map.json with page scopes and dictionaries', () => {
+    const config = makeConfig({
+      dictionaries: {
+        global: { include: ['shared.*'] },
+      },
+    });
+
+    generate(config);
+
+    const scopeMap = JSON.parse(
+      fs.readFileSync(path.join(config.outDir!, 'scope-map.json'), 'utf-8'),
+    );
+    expect(scopeMap.defaultLocale).toBe('en');
+    expect(scopeMap.pages.ProductsPage).toEqual({
+      scopes: ['products.index'],
+      dictionaries: ['global'],
+    });
+  });
 });
 
 describe('report', () => {
@@ -145,5 +164,55 @@ describe('report', () => {
     );
     expect(stats.routes).toBe(1);
     expect(stats.totalKeysInCode).toBeGreaterThan(0);
+  });
+});
+
+describe('build', () => {
+  it('writes scope-map.json with page scopes and dictionaries', () => {
+    const config = makeConfig({
+      dictionaries: {
+        global: { include: ['shared.*'] },
+      },
+    });
+
+    build(config);
+
+    const scopeMap = JSON.parse(
+      fs.readFileSync(path.join(config.outDir!, 'scope-map.json'), 'utf-8'),
+    );
+    expect(scopeMap.defaultLocale).toBe('en');
+    expect(scopeMap.pages.ProductsPage).toEqual({
+      scopes: ['products.index'],
+      dictionaries: ['global'],
+    });
+  });
+});
+
+describe('installSkill', () => {
+  it('copies the packaged skill into the project skills directory by default', () => {
+    const result = installSkill({ rootDir: tmpDir, quiet: true });
+
+    expect(result.copied).toBe(true);
+    expect(result.overwritten).toBe(false);
+    expect(result.destinationDir).toBe(
+      path.join(tmpDir, '.agents', 'skills', 'vite-bundled-i18n'),
+    );
+    expect(fs.existsSync(path.join(result.destinationDir, 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(result.destinationDir, 'references', 'setup.md'))).toBe(true);
+  });
+
+  it('leaves an existing installed skill alone unless force is set', () => {
+    const first = installSkill({ rootDir: tmpDir, quiet: true });
+    const markerPath = path.join(first.destinationDir, 'marker.txt');
+    fs.writeFileSync(markerPath, 'custom');
+
+    const second = installSkill({ rootDir: tmpDir, quiet: true });
+    expect(second.copied).toBe(false);
+    expect(fs.existsSync(markerPath)).toBe(true);
+
+    const third = installSkill({ rootDir: tmpDir, quiet: true, force: true });
+    expect(third.copied).toBe(true);
+    expect(third.overwritten).toBe(true);
+    expect(fs.existsSync(markerPath)).toBe(false);
   });
 });

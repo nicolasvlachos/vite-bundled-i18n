@@ -21,7 +21,8 @@ if (fs.existsSync(generatedDts)) {
     'export interface I18nNestedKeys {}',
     'export interface I18nParamsMap {}',
     'export interface I18nScopeMap {}',
+    'export type I18nPageIdentifier = string;',
+    'export const PAGE_SCOPE_MAP: Readonly<Record<string, readonly string[]>>;',
     '',
   ].join('\n'));
 }
-

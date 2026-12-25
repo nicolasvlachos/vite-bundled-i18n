@@ -116,7 +116,9 @@ export default defineConfig({
 - `__i18n/{locale}/_dict/{name}.json`
 - `__i18n/{locale}/{scope}.json`
 - `__i18n/compiled/manifest.js`
-- compiled map modules under `__i18n/compiled`
+- compiled map modules under `__i18n/compiled` (skipped when the shared config sets `compiled: { enabled: false }`, see [Compiled mode vs JSON mode](#11-compiled-mode-vs-json-mode))
+
+**Minified bundles:** pass `prettyBundles: false` to write the JSON bundles without indentation. Content is identical after `JSON.parse`; files are roughly 20–30% smaller raw (about 10% after gzip). The default is still indented output. Bundle URLs aren't content-hashed, so serve `__i18n/` with revalidation (e.g. `Cache-Control: no-cache` with ETags) or a short `max-age` so each deploy's bundles are picked up.
 
 **Devtools:** Pass `dev: { devBar: true }` to show the translation drawer during development. It displays per-page key usage, bundle efficiency, and missing translations without any server round-trips:
 
@@ -544,8 +546,21 @@ __i18n/compiled/en/_dict/global.js → import() → flat Map
 
 ### Controlling the mode
 
+If you don't use compiled mode, set `compiled: { enabled: false }` in your shared config. Builds then skip compiled output (much faster on large apps), and the runtime, which receives the same value when you spread the shared config into `createI18n()`, fetches JSON bundles:
+
 ```ts
-// Build: disable compiled output entirely (JSON only)
+// src/i18n.config.ts: one switch for build and runtime
+export const i18nConfig = defineI18nConfig({
+  localesDir: 'locales',
+  compiled: { enabled: false },
+})
+```
+
+The finer-grained switches still work and take precedence:
+
+```ts
+// Build: control compiled output explicitly. Overrides the shared
+// `compiled.enabled` either way (`true` forces compiled output).
 i18nPlugin(i18nConfig, {
   emitCompiled: false,
 })
@@ -568,6 +583,8 @@ createI18n({
   compiled: { enabled: 'auto' },
 })
 ```
+
+A build that writes no compiled output (`emitCompiled: false`, or shared `compiled.enabled: false`) injects no manifest URL, so `'auto'` and unset runtimes fetch JSON instead of importing a missing `manifest.js`. That holds when the URL would come from `publicBase` or `resolveUrl` too. Only `enabled: true`, an explicit `manifestUrl` or a `loadManifest` loader still opts in.
 
 ### When to use which
 

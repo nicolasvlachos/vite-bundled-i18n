@@ -1,4 +1,4 @@
-import type { DictionaryConfig } from './types';
+import type { CompiledConfig, DictionaryConfig } from './types';
 import type { StrictExtractionConfig } from '../extractor/strict-extraction';
 
 /**
@@ -15,6 +15,26 @@ export interface I18nSharedConfig {
   localesDir: string;
   /** Named groups of namespaces. Must be identical between runtime and plugin. */
   dictionaries?: Record<string, DictionaryConfig>;
+  /**
+   * Compiled-runtime switch, shared by the runtime and the build.
+   *
+   * Spread into `createI18n()` it sets the runtime's `compiled.enabled`
+   * (an explicit runtime `compiled` still wins). The build plugin reads it
+   * too: with `enabled: false` it skips writing compiled modules, which the
+   * runtime would never load, unless `emitCompiled: true` forces them.
+   *
+   * If you don't use compiled mode, set `compiled: { enabled: false }` here
+   * once and both sides agree.
+   *
+   * @example
+   * ```ts
+   * export const i18nConfig = defineI18nConfig({
+   *   localesDir: 'locales',
+   *   compiled: { enabled: false },
+   * });
+   * ```
+   */
+  compiled?: Pick<CompiledConfig, 'enabled'>;
   /** Extraction configuration shared between the plugin and CLI. */
   extraction?: {
     /** Additional property names to scan as translation key fields. */
@@ -210,6 +230,13 @@ function isValidPattern(pattern: string): boolean {
 function validateConfig(config: I18nSharedConfig): void {
   if (!config.localesDir || typeof config.localesDir !== 'string') {
     throw new Error('vite-bundled-i18n: localesDir must be a non-empty string');
+  }
+
+  const compiledEnabled = config.compiled?.enabled;
+  if (compiledEnabled !== undefined && compiledEnabled !== true && compiledEnabled !== false && compiledEnabled !== 'auto') {
+    throw new Error(
+      `vite-bundled-i18n: compiled.enabled must be true, false or 'auto', got ${JSON.stringify(compiledEnabled)}`,
+    );
   }
 
   if (config.dictionaries) {

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Vite Bundled i18n"
+  short_description: "Use vite-bundled-i18n in consumer apps"
+  default_prompt: "Use $vite-bundled-i18n to add route-aware i18n to this Vite app."

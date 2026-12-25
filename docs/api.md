@@ -619,6 +619,16 @@ npx vite-bundled-i18n build --no-cache
 npx vite-bundled-i18n analyze --clear-cache
 ```
 
+### Skill Installer
+
+The published package includes a Codex skill for consumer app setup, best practices, API notes, and troubleshooting:
+
+```bash
+npx vite-bundled-i18n install-skill
+```
+
+Default destination is `.agents/skills/vite-bundled-i18n` under the current project. Use `--global` to install into `${CODEX_HOME:-~/.codex}/skills`, `--target <skills-dir>` for a custom skills directory, and `--force` to replace an existing copy.
+
 **Dev-mode HMR integration.** During `vite dev` the plugin registers a `transform` hook that piggybacks on Vite's own parse pipeline. When Vite transforms a source file (cold load or HMR), the cache entry for that file is refreshed in-place. No extra AST parse — we reuse Vite's tokenization.
 
 **CI builds.** The cache is on by default in CI too. If your runner persists `.i18n/cache/` between builds (most monorepo tools do), `vite build` becomes near-instant when nothing changed. If the directory is ephemeral, the cache is simply empty and the behavior matches v0.4.0.

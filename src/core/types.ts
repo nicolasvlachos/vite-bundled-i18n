@@ -319,7 +319,9 @@ export interface CacheStats {
 export interface CompiledConfig {
   /**
    * Whether compiled mode should be attempted.
-   * `auto` means "use the build-injected manifest URL when available".
+   * `auto` (and unset) means "use the build-injected manifest URL when
+   * available". Builds that wrote no compiled modules inject none, so the
+   * runtime fetches JSON bundles instead.
    */
   enabled?: boolean | 'auto';
   /**

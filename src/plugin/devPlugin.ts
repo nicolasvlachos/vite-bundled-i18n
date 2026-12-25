@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Plugin, ResolvedConfig } from 'vite';
@@ -8,6 +9,9 @@ import {
   resolveDictionaryOwnership,
 } from '../extractor/dictionary-ownership';
 import {
+  extractPlaceholders,
+  flattenToKeyPaths,
+  flattenToLeafValues,
   generateTypes,
   writeRuntimeConst,
   runtimePathFromTypesPath,
@@ -118,6 +122,62 @@ export interface I18nDevPluginOptions {
 
 const DEV_EMITTED_FILES_MANIFEST = '.vite-bundled-i18n-dev-files.json';
 
+/**
+ * One parsed locale file, cached by the dev plugin instance. `mtimeMs` and
+ * `size` re-validate the entry against disk on every use, so a write the
+ * watcher hasn't reported yet is still picked up. Values are shared between
+ * requests and treated as read-only.
+ */
+interface CachedNamespaceFile {
+  mtimeMs: number;
+  size: number;
+  data: Record<string, unknown> | undefined;
+  /** `flattenKeys(data)`, computed on first use. */
+  flatKeys?: string[];
+  /** Hash of what generated types read from this file, computed on first use. */
+  typeSignature?: string;
+}
+
+/**
+ * Hash of everything `generateTypes` takes from one namespace file: its key
+ * paths and the `{{placeholder}}` names of each value. Two versions with the
+ * same signature produce the same generated types, so a value-only edit
+ * that keeps the placeholders doesn't need a types rebuild.
+ */
+function typeSignatureOf(data: unknown): string {
+  const isObject = data !== null && typeof data === 'object' && !Array.isArray(data);
+  const keyPaths = isObject ? flattenToKeyPaths(data as object) : [];
+  const params: Array<[string, string[]]> = [];
+  if (isObject) {
+    for (const [keyPath, value] of flattenToLeafValues(data as object)) {
+      const placeholders = extractPlaceholders(value);
+      if (placeholders.length > 0) params.push([keyPath, placeholders]);
+    }
+  }
+  return crypto.createHash('sha1').update(JSON.stringify([keyPaths, params])).digest('hex');
+}
+
+/**
+ * Whether a dictionary rule could include any key of `namespace`, i.e.
+ * whether that dictionary's bundle depends on the namespace file. Mirrors
+ * `keyMatchesPattern` for a key `${namespace}.<anything>`.
+ */
+function ruleMayIncludeNamespace(include: readonly string[], namespace: string): boolean {
+  const nsPrefix = `${namespace}.`;
+  const nsHead = namespace.split('.')[0];
+  return include.some((pattern) => {
+    if (pattern.includes('.')) {
+      if (pattern.endsWith('*')) {
+        const prefix = pattern.slice(0, -1);
+        return prefix.startsWith(nsPrefix) || nsPrefix.startsWith(prefix);
+      }
+      return pattern.startsWith(nsPrefix);
+    }
+    if (pattern.endsWith('*')) return nsHead.startsWith(pattern.slice(0, -1));
+    return nsHead === pattern;
+  });
+}
+
 /** Wrap a function so it only runs once, even if invoked from multiple exit hooks. */
 function onceFactory(fn: () => void): () => void {
   let called = false;
@@ -176,6 +236,16 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
   // Cache diagnostics payload — invalidated on locale file changes.
   let cachedDiagnostics: ReturnType<typeof buildDevDiagnostics> | undefined;
 
+  // Parsed locale files, keyed by absolute path. Entries re-validate against
+  // mtime + size on every read, and the watcher drops a file's entry on
+  // change / add / unlink.
+  const namespaceFileCache = new Map<string, CachedNamespaceFile>();
+
+  // Signature of the inputs behind the last generated types (default-locale
+  // key paths + placeholders, scopes and page map). Equal signature → the
+  // types file would be byte-identical, so regenerateTypes skips the work.
+  let lastTypesSignature: string | undefined;
+
   // Cache of (scope → set of cross-ns extras namespaces) for this project,
   // used only when crossNamespacePacking is enabled. Invalidated whenever
   // locale or page source files change. Keyed by scope string.
@@ -230,18 +300,56 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
     locale: string,
     namespace: string,
   ): Record<string, unknown> | undefined {
+    return readNamespaceEntry(locale, namespace)?.data;
+  }
+
+  /**
+   * Cached parse of `{locales}/{locale}/{namespace}.json`. Re-reads only when
+   * the file's mtime or size changed. Returns undefined for a missing or
+   * malformed file (not cached, so a fix is picked up on the next read).
+   */
+  function readNamespaceEntry(
+    locale: string,
+    namespace: string,
+  ): CachedNamespaceFile | undefined {
     const filePath = path.join(
       resolveLocalesPath(),
       locale,
       `${namespace}.json`,
     );
 
+    let stat: fs.Stats;
     try {
-      const content = fs.readFileSync(filePath, 'utf-8');
-      return JSON.parse(content);
+      stat = fs.statSync(filePath);
     } catch {
+      namespaceFileCache.delete(filePath);
       return undefined;
     }
+
+    const cached = namespaceFileCache.get(filePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached;
+    }
+
+    try {
+      const content = fs.readFileSync(filePath, 'utf-8');
+      const entry: CachedNamespaceFile = {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        data: JSON.parse(content),
+      };
+      namespaceFileCache.set(filePath, entry);
+      return entry;
+    } catch {
+      namespaceFileCache.delete(filePath);
+      return undefined;
+    }
+  }
+
+  /** `flattenKeys` of a cached namespace file, memoised on the entry. */
+  function flatKeysOf(entry: CachedNamespaceFile): string[] {
+    entry.flatKeys ??= flattenKeys(entry.data);
+    return entry.flatKeys;
   }
 
   function resolveLocalesPath(): string {
@@ -567,37 +675,89 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
         for (const s of entry.scopes) scopes.add(s);
       }
       const typesOutPath = resolveTypesOutPath();
+      const runtimePath = runtimePathFromTypesPath(typesOutPath);
       const hasPageMap = Object.keys(pageScopeMap).length > 0;
+      const sortedScopes = [...scopes].sort();
+
+      // Skip when nothing generateTypes reads has changed (e.g. a value-only
+      // edit, or any edit outside the default locale). The signature is
+      // computed before generating, so an edit racing this call can only
+      // cause an extra rebuild later, never a missed one.
+      const signature = computeTypesSignature(JSON.stringify([sortedScopes, pageScopeMap]));
+      if (
+        signature !== undefined
+        && signature === lastTypesSignature
+        && fs.existsSync(typesOutPath)
+        && fs.existsSync(runtimePath)
+      ) {
+        return;
+      }
+
       writeTextFileIfChanged(
         typesOutPath,
         generateTypes(
           resolveLocalesPath(),
           defaultLocale,
-          scopes.size > 0 ? [...scopes].sort() : undefined,
+          scopes.size > 0 ? sortedScopes : undefined,
           hasPageMap ? pageScopeMap : undefined,
         ),
       );
       // Runtime `.js` companion for the `vite-bundled-i18n/generated`
       // resolve.alias — Vite can't resolve tsconfig-path aliases on its own.
       writeRuntimeConst(
-        runtimePathFromTypesPath(typesOutPath),
+        runtimePath,
         hasPageMap ? pageScopeMap : undefined,
       );
+      lastTypesSignature = signature;
     } catch {
       // Silently skip if locales dir doesn't exist yet
     }
   }
 
-  function removeManagedDevFiles(manifestPath: string): void {
-    let previousFiles: string[] = [];
+  /**
+   * Signature of every input `generateTypes` uses: the default locale's
+   * namespace files (key paths + placeholders) plus the scope/page data.
+   * Reads files through the cache, so unchanged files cost one `stat`.
+   * Undefined when a file can't be read; the caller then regenerates.
+   */
+  function computeTypesSignature(scopeData: string): string | undefined {
     try {
-      previousFiles = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as string[];
+      const files = fs.readdirSync(path.join(resolveLocalesPath(), defaultLocale))
+        .filter((file) => file.endsWith('.json'))
+        .sort();
+      const hash = crypto.createHash('sha1').update(scopeData);
+      for (const file of files) {
+        const namespace = file.slice(0, -'.json'.length);
+        const entry = readNamespaceEntry(defaultLocale, namespace);
+        if (!entry) return undefined;
+        entry.typeSignature ??= typeSignatureOf(entry.data);
+        hash.update(`\0${namespace}\0${entry.typeSignature}`);
+      }
+      return hash.digest('hex');
     } catch {
-      return;
+      return undefined;
     }
+  }
+
+  function readManagedDevFiles(manifestPath: string): string[] | undefined {
+    try {
+      return JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as string[];
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Deletes the files listed in the emitted-files manifest, except `keep`.
+   * With an empty `keep` it removes everything (shutdown).
+   */
+  function removeManagedDevFiles(manifestPath: string, keep: ReadonlySet<string> = new Set()): void {
+    const previousFiles = readManagedDevFiles(manifestPath);
+    if (!previousFiles) return;
 
     for (const relativeFile of previousFiles) {
       if (!publicAssetsDir) break;
+      if (keep.has(relativeFile)) continue;
       const fullPath = path.join(publicAssetsDir, relativeFile);
       try {
         fs.rmSync(fullPath, { force: true });
@@ -671,8 +831,10 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
     const writtenFiles = new Set<string>();
 
     fs.mkdirSync(publicAssetsDir, { recursive: true });
-    removeManagedDevFiles(manifestPath);
 
+    // Write the new set first (unchanged files are left alone), then delete
+    // only files that are no longer produced. Pages fetching translations
+    // mid-refresh never hit a missing file.
     writeDevAsset('__dev/analysis.json', diagnostics, writtenFiles);
 
     const locales = listLocales();
@@ -706,16 +868,116 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
       }
     }
 
+    removeManagedDevFiles(manifestPath, writtenFiles);
+
     writeTextFileIfChanged(
       manifestPath,
       `${JSON.stringify([...writtenFiles].sort(), null, 2)}\n`,
     );
   }
 
+  /**
+   * Re-emits only the public dev files that can contain `namespace` for
+   * `locale`: its own `_scope` file, the `_scope` files of namespaces that
+   * pack it as a cross-namespace extra, and the dictionaries whose include
+   * rules can match it. Unchanged content isn't rewritten.
+   */
+  function emitDevAssetsForNamespace(locale: string, namespace: string): void {
+    if (!shouldEmitPublicAssets || !publicAssetsDir) return;
+
+    const manifestPath = path.join(publicAssetsDir, DEV_EMITTED_FILES_MANIFEST);
+    const managed = readManagedDevFiles(manifestPath);
+    if (!managed) {
+      emitDevAssets();
+      return;
+    }
+
+    const writtenFiles = new Set<string>();
+    const localeDir = path.join(resolveLocalesPath(), locale);
+    const emitScopeFile = (ns: string) => {
+      if (!fs.existsSync(path.join(localeDir, `${ns}.json`))) return;
+      writeDevAsset(
+        path.join(locale, '_scope', `${ns}.json`),
+        buildScopeBundle(locale, ns, 'namespace'),
+        writtenFiles,
+      );
+    };
+
+    emitScopeFile(namespace);
+    for (const owner of namespacesPackingExtra(namespace)) {
+      if (owner !== namespace) emitScopeFile(owner);
+    }
+
+    for (const rule of getDictionaryRules()) {
+      if (!ruleMayIncludeNamespace(rule.include, namespace)) continue;
+      writeDevAsset(
+        path.join(locale, '_dict', `${rule.name}.json`),
+        buildDictionaryBundle(locale, rule.name),
+        writtenFiles,
+      );
+    }
+
+    const managedSet = new Set(managed);
+    if ([...writtenFiles].some((file) => !managedSet.has(file))) {
+      for (const file of writtenFiles) managedSet.add(file);
+      writeTextFileIfChanged(
+        manifestPath,
+        `${JSON.stringify([...managedSet].sort(), null, 2)}\n`,
+      );
+    }
+  }
+
+  /**
+   * Primary namespaces whose dev scope bundles can inline `namespace` as a
+   * cross-namespace extra: from the lean-path scope plans and from the
+   * full-namespace fallback's extras index. Both are cached analysis data.
+   */
+  function namespacesPackingExtra(namespace: string): Set<string> {
+    const owners = new Set<string>();
+    if (config.bundling?.dev?.leanBundles !== false) {
+      for (const plan of getScopePlansCached()) {
+        if (plan.extras.has(namespace)) owners.add(plan.namespace);
+      }
+    }
+    if (config.bundling?.crossNamespacePacking) {
+      for (const [owner, extras] of getExtrasIndex().byNamespace) {
+        if (extras.has(namespace)) owners.add(owner);
+      }
+    }
+    return owners;
+  }
+
+  /** Full refresh: startup, and locale files added or removed. */
   function refreshDevArtifacts(): void {
     invalidateDiagnosticsCache();
     regenerateTypes();
     emitDevAssets();
+  }
+
+  /**
+   * Refresh after an existing `{locale}/{namespace}.json` changed. The
+   * namespace set is unchanged, so the walked analysis (scope plans,
+   * ownership, extras, scope map) stays valid; only locale-content caches
+   * are dropped. Types regenerate only if the change affects them, and only
+   * the public files that can contain this namespace are re-emitted.
+   */
+  function refreshAfterNamespaceChange(locale: string, namespace: string): void {
+    cachedDiagnostics = undefined;
+    regenerateTypes();
+    emitDevAssetsForNamespace(locale, namespace);
+  }
+
+  /**
+   * `{locale, namespace}` for a file directly inside a locale directory
+   * (`{locales}/{locale}/{namespace}.json`); undefined otherwise.
+   */
+  function parseLocaleFile(filePath: string): { locale: string; namespace: string } | undefined {
+    const relative = path.relative(resolveLocalesPath(), filePath);
+    const parts = relative.split(path.sep);
+    if (parts.length !== 2 || parts[0] === '..' || !parts[0] || !parts[1].endsWith('.json')) {
+      return undefined;
+    }
+    return { locale: parts[0], namespace: parts[1].slice(0, -'.json'.length) };
   }
 
   /**
@@ -740,10 +1002,11 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
     const bundle: Record<string, unknown> = {};
     for (const file of files) {
       const ns = file.slice(0, -'.json'.length);
-      const data = readNamespaceFile(locale, ns);
-      if (!data) continue;
+      const entry = readNamespaceEntry(locale, ns);
+      const data = entry?.data;
+      if (!entry || !data) continue;
 
-      const matchedSubKeys = flattenKeys(data)
+      const matchedSubKeys = flatKeysOf(entry)
         .filter((subKey) => rule.include.some((pattern) => keyMatchesPattern(`${ns}.${subKey}`, pattern)));
       if (matchedSubKeys.length === 0) continue;
 
@@ -1138,12 +1401,19 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
           return;
         }
 
+        namespaceFileCache.delete(normalizedPath);
+
         if (event === 'add') {
           scheduleAddRefresh(normalizedPath, 'locale');
           return;
         }
 
-        refreshDevArtifacts();
+        const localeFile = event === 'change' ? parseLocaleFile(normalizedPath) : undefined;
+        if (localeFile) {
+          refreshAfterNamespaceChange(localeFile.locale, localeFile.namespace);
+        } else {
+          refreshDevArtifacts();
+        }
         emitRefreshUpdate(normalizedPath, 'locale');
       };
 

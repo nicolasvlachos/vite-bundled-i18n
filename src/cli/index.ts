@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import { analyze, generate, compile, report, build, clean, rebuild } from './commands';
+import { analyze, generate, compile, report, build, clean, rebuild, installSkill } from './commands';
 import type { CliConfig, CleanOptions } from './commands';
 
-const COMMANDS = ['analyze', 'generate', 'compile', 'report', 'build', 'clean', 'rebuild'] as const;
+const COMMANDS = ['analyze', 'generate', 'compile', 'report', 'build', 'clean', 'rebuild', 'install-skill'] as const;
 type Command = (typeof COMMANDS)[number];
 
 function printUsage(): void {
@@ -18,6 +18,7 @@ function printUsage(): void {
   console.log('  build     — Run analyze + generate + compile + report in one step');
   console.log('  clean     — Remove .i18n/ generated artifacts (extraction cache, reports, types, build-stamp)');
   console.log('  rebuild   — clean + build (use when prod bundles look stale or out-of-sync)');
+  console.log('  install-skill — Copy the packaged Codex skill into a consumer app');
   console.log('');
   console.log('Options:');
   console.log('  --config <path>      Path to config file (default: i18n.config.json)');
@@ -25,6 +26,9 @@ function printUsage(): void {
   console.log('  --clear-cache        Clear the extraction cache before running');
   console.log('  --extra-path <path>  (clean/rebuild) Additional path to remove. Repeatable.');
   console.log('  --allow-outside-root (clean/rebuild) Permit --extra-path entries outside the project root.');
+  console.log('  --target <path>      (install-skill) Skills directory. Default: .agents/skills');
+  console.log('  --global             (install-skill) Install to ${CODEX_HOME:-~/.codex}/skills');
+  console.log('  --force              (install-skill) Replace an existing installed skill.');
 }
 
 function loadConfig(configPath: string): CliConfig {
@@ -45,6 +49,9 @@ interface ParsedArgs {
   clearCache: boolean;
   extraPaths: string[];
   allowOutsideRoot: boolean;
+  skillTargetDir?: string;
+  installGlobal: boolean;
+  force: boolean;
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -54,6 +61,9 @@ function parseArgs(argv: string[]): ParsedArgs {
   let noCache = false;
   let clearCache = false;
   let allowOutsideRoot = false;
+  let installGlobal = false;
+  let force = false;
+  let skillTargetDir: string | undefined;
   const extraPaths: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
@@ -68,6 +78,12 @@ function parseArgs(argv: string[]): ParsedArgs {
       extraPaths.push(args[++i]);
     } else if (arg === '--allow-outside-root') {
       allowOutsideRoot = true;
+    } else if (arg === '--target' && i + 1 < args.length) {
+      skillTargetDir = args[++i];
+    } else if (arg === '--global') {
+      installGlobal = true;
+    } else if (arg === '--force') {
+      force = true;
     } else if (arg === '--help' || arg === '-h') {
       printUsage();
       process.exit(0);
@@ -85,10 +101,39 @@ function parseArgs(argv: string[]): ParsedArgs {
     process.exit(1);
   }
 
-  return { command: command!, configPath, noCache, clearCache, extraPaths, allowOutsideRoot };
+  return {
+    command: command!,
+    configPath,
+    noCache,
+    clearCache,
+    extraPaths,
+    allowOutsideRoot,
+    skillTargetDir,
+    installGlobal,
+    force,
+  };
 }
 
-const { command, configPath, noCache, clearCache, extraPaths, allowOutsideRoot } = parseArgs(process.argv);
+const {
+  command,
+  configPath,
+  noCache,
+  clearCache,
+  extraPaths,
+  allowOutsideRoot,
+  skillTargetDir,
+  installGlobal,
+  force,
+} = parseArgs(process.argv);
+
+if (command === 'install-skill') {
+  installSkill({
+    targetDir: skillTargetDir,
+    global: installGlobal,
+    force,
+  });
+  process.exit(0);
+}
 
 // `clean` is the only command that doesn't strictly require a config file —
 // it operates on `outDir` (defaults to `.i18n/`) plus any `--extra-path`
@@ -128,7 +173,7 @@ if (command === 'rebuild') {
   process.exit(0);
 }
 
-const commands: Record<Exclude<Command, 'clean' | 'rebuild'>, (cfg: CliConfig) => void> = {
+const commands: Record<Exclude<Command, 'clean' | 'rebuild' | 'install-skill'>, (cfg: CliConfig) => void> = {
   analyze,
   generate,
   compile,
@@ -136,4 +181,4 @@ const commands: Record<Exclude<Command, 'clean' | 'rebuild'>, (cfg: CliConfig) =
   build,
 };
 
-commands[command as Exclude<Command, 'clean' | 'rebuild'>](config);
+commands[command as Exclude<Command, 'clean' | 'rebuild' | 'install-skill'>](config);

@@ -1,7 +1,7 @@
 {
   "name": "vite-bundled-i18n",
   "private": false,
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Route-aware i18n bundler for Vite. Translations are AST-extracted, tree-shaken per page, and shipped as scope-matched bundles — not loaded globally.",
   "type": "module",
   "types": "./dist/index.d.ts",
@@ -31,12 +31,17 @@
     "access": "public"
   },
   "dependencies": {
-    "tinyglobby": "^0.2.16"
+    "tinyglobby": "^0.2.16",
+    "typescript": "~6.0.3"
   },
   "files": [
     "dist/**/*.js",
     "dist/**/*.js.map",
     "dist/**/*.d.ts",
+    "skills/**",
+    "docs/api.md",
+    "docs/architecture.md",
+    "docs/getting-started.md",
     "README.md",
     "LICENSE"
   ],
@@ -126,7 +131,6 @@
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "tsx": "^4.21.0",
-    "typescript": "~6.0.3",
     "typescript-eslint": "^8.58.0",
     "vite": "^8.0.4",
     "vitest": "^4.1.4",

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ProjectAnalysis } from './walker-types';
 import { flattenKeys } from './bundle-generator';
+import type { LocaleStore } from './locale-store';
 import type { DictionaryConfig } from '../core/types';
 import {
   keyMatchesPattern,
@@ -16,8 +17,23 @@ import {
 export function flattenLocaleKeys(
   localesDir: string,
   defaultLocale: string,
+  localeStore?: LocaleStore,
 ): Map<string, string[]> {
   const result = new Map<string, string[]>();
+
+  // Reuse files the build already parsed (same readdir order, same
+  // skip-on-malformed behaviour).
+  if (localeStore && localeStore.localesDir === localesDir) {
+    for (const namespace of localeStore.namespaces(defaultLocale)) {
+      try {
+        result.set(namespace, flattenKeys(localeStore.namespace(defaultLocale, namespace)));
+      } catch {
+        // skip malformed files
+      }
+    }
+    return result;
+  }
+
   const localeDir = path.join(localesDir, defaultLocale);
 
   if (!fs.existsSync(localeDir)) return result;
@@ -380,8 +396,9 @@ export function generateReports(
   defaultLocale: string,
   outDir: string,
   dictionaries?: Record<string, DictionaryConfig>,
+  localeStore?: LocaleStore,
 ): void {
-  const availableKeys = flattenLocaleKeys(localesDir, defaultLocale);
+  const availableKeys = flattenLocaleKeys(localesDir, defaultLocale, localeStore);
 
   const manifest = generateManifest(analysis);
   const missing = generateMissing(analysis, availableKeys);

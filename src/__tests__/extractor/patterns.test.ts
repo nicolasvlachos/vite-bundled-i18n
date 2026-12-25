@@ -107,8 +107,70 @@ describe('findTranslationCalls', () => {
     expect(calls[0].key).toBe('some.key');
   });
 
+  it('extracts untracked t() property access on as-const objects in global mode', () => {
+    const sf = parse(`
+      const KEYS = { active: 'products.status.active', archived: 'products.status.archived' } as const;
+      export function label(t: (key: string) => string) {
+        return t(KEYS.active);
+      }
+    `);
+    const calls = findTranslationCalls(sf, globalOpts);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].key).toBe('products.status.active');
+    expect(calls[0].dynamic).toBe(false);
+  });
+
+  it('extracts untracked t() element access on as-const objects to all values in global mode', () => {
+    const sf = parse(`
+      const KEYS = { active: 'products.status.active', archived: 'products.status.archived' } as const;
+      export function label(t: (key: string) => string, status: keyof typeof KEYS) {
+        return t(KEYS[status]);
+      }
+    `);
+    const calls = findTranslationCalls(sf, globalOpts);
+    expect(calls).toHaveLength(2);
+    expect(calls.map((call) => call.key).sort()).toEqual([
+      'products.status.active',
+      'products.status.archived',
+    ]);
+    expect(calls.every((call) => !call.dynamic)).toBe(true);
+  });
+
+  it('extracts untracked t() string enum member access in global mode', () => {
+    const sf = parse(`
+      enum Status { Active = 'products.status.active', Archived = 'products.status.archived' }
+      export function label(t: (key: string) => string) {
+        return t(Status.Active);
+      }
+    `);
+    const calls = findTranslationCalls(sf, globalOpts);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].key).toBe('products.status.active');
+  });
+
+  it('keeps broad untracked helper extraction disabled in scoped mode', () => {
+    const sf = parse(`
+      const KEYS = { active: 'products.status.active' } as const;
+      const t = (key: string) => key;
+      t(KEYS.active);
+    `);
+    const calls = findTranslationCalls(sf, scopedOpts);
+    expect(calls).toHaveLength(0);
+  });
+
   it('ignores t() calls without dotted keys (no false positives)', () => {
     const sf = parse("const t = (x: string) => x;\nt('nodots');");
+    const calls = findTranslationCalls(sf, globalOpts);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('ignores untracked const-object helper keys without dots', () => {
+    const sf = parse(`
+      const KEYS = { ok: 'ok', cancel: 'cancel' } as const;
+      const t = (key: string) => key;
+      t(KEYS.ok);
+      t(KEYS[action]);
+    `);
     const calls = findTranslationCalls(sf, globalOpts);
     expect(calls).toHaveLength(0);
   });

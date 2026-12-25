@@ -924,3 +924,179 @@ describe('i18nDevPlugin', () => {
     expect(fs.existsSync(harness.publicAssetsDir)).toBe(false);
   });
 });
+
+describe('i18nDevPlugin locale refresh (selective)', () => {
+  const sidecarHarness = (configOverrides?: Parameters<typeof createPluginHarness>[2]) => createPluginHarness({
+    pages: ['src/pages/**/*.tsx'],
+    defaultLocale: 'en',
+    emitPublicAssets: true,
+  }, {
+    publicDir: false,
+  }, configOverrides);
+
+  const typesPath = () => path.join(tmpDir, '.i18n', 'i18n-generated.ts');
+  const runtimePath = () => path.join(tmpDir, '.i18n', 'i18n-generated.js');
+  const localeFile = (rel: string) => path.join(tmpDir, 'locales', rel);
+  const readJson = (file: string) => JSON.parse(fs.readFileSync(file, 'utf-8'));
+
+  /** Spies on fs while `fn` runs; returns the paths written, removed and read. */
+  function recordFs(fn: () => void) {
+    const writes = vi.spyOn(fs, 'writeFileSync');
+    const removes = vi.spyOn(fs, 'rmSync');
+    const reads = vi.spyOn(fs, 'readFileSync');
+    try {
+      fn();
+      const paths = (spy: { mock: { calls: unknown[][] } }) => spy.mock.calls.map((call) => String(call[0]));
+      return { written: paths(writes), removed: paths(removes), read: paths(reads) };
+    } finally {
+      writes.mockRestore();
+      removes.mockRestore();
+      reads.mockRestore();
+    }
+  }
+
+  it('a value-only edit re-emits only the affected file and skips type generation', () => {
+    const harness = sidecarHarness();
+    const scopeFile = path.join(harness.publicAssetsDir, 'en/_scope/products.json');
+    const typesBefore = fs.readFileSync(typesPath(), 'utf-8');
+
+    fs.writeFileSync(
+      localeFile('en/products.json'),
+      JSON.stringify({ index: { heading: 'Renamed Products' }, show: { title: 'Product Details' } }),
+    );
+    const io = recordFs(() => harness.trigger('change', localeFile('en/products.json')));
+
+    expect(readJson(scopeFile)).toEqual({ products: { index: { heading: 'Renamed Products' } } });
+    // Only the products scope file is written; nothing is deleted.
+    expect(io.written).toEqual([scopeFile]);
+    expect(io.removed).toEqual([]);
+    // generateTypes didn't run: no types writes, and the only locale file
+    // read is the one that changed.
+    expect(io.written).not.toContain(typesPath());
+    expect(io.written).not.toContain(runtimePath());
+    expect(io.read.filter((file) => file.startsWith(path.join(tmpDir, 'locales')))).toEqual([
+      localeFile('en/products.json'),
+    ]);
+    expect(fs.readFileSync(typesPath(), 'utf-8')).toBe(typesBefore);
+    expect(harness.wsSend).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ locales: ['en'], changedFile: localeFile('en/products.json') }),
+    }));
+  });
+
+  it('a key-adding edit regenerates types', () => {
+    const harness = sidecarHarness();
+    expect(fs.readFileSync(typesPath(), 'utf-8')).not.toContain('subtitle');
+
+    fs.writeFileSync(
+      localeFile('en/products.json'),
+      JSON.stringify({ index: { heading: 'All Products', subtitle: 'New' }, show: { title: 'Product Details' } }),
+    );
+    harness.trigger('change', localeFile('en/products.json'));
+
+    expect(fs.readFileSync(typesPath(), 'utf-8')).toContain('subtitle');
+  });
+
+  it('a placeholder change regenerates types even though the keys are the same', () => {
+    const harness = sidecarHarness();
+    expect(fs.readFileSync(typesPath(), 'utf-8')).not.toContain('count: TranslationValue');
+
+    fs.writeFileSync(
+      localeFile('en/products.json'),
+      JSON.stringify({ index: { heading: '{{count}} Products' }, show: { title: 'Product Details' } }),
+    );
+    harness.trigger('change', localeFile('en/products.json'));
+
+    expect(fs.readFileSync(typesPath(), 'utf-8')).toContain(`'products.index.heading': { count: TranslationValue }`);
+  });
+
+  it('an edit to a dictionary namespace re-emits the dictionary, not unrelated scopes', () => {
+    const harness = sidecarHarness();
+    const dictFile = path.join(harness.publicAssetsDir, 'en/_dict/global.json');
+    const ownScopeFile = path.join(harness.publicAssetsDir, 'en/_scope/global.json');
+
+    fs.writeFileSync(localeFile('en/global.json'), JSON.stringify({ appName: 'Shop' }));
+    const io = recordFs(() => harness.trigger('change', localeFile('en/global.json')));
+
+    expect(readJson(dictFile).global).toEqual({ appName: 'Shop' });
+    // The dictionary and the namespace's own scope file; products is untouched.
+    expect(io.written.sort()).toEqual([dictFile, ownScopeFile].sort());
+  });
+
+  it('an edit to a packed cross-namespace extra re-emits the scope that inlines it', () => {
+    const harness = sidecarHarness({ bundling: { crossNamespacePacking: true } });
+    const productsScope = path.join(harness.publicAssetsDir, 'en/_scope/products.json');
+    // `shared.secret` is excluded from the global dictionary, so the
+    // products scope bundle packs it as a cross-namespace extra.
+    expect(readJson(productsScope).shared).toEqual({ secret: 'Classified' });
+
+    fs.writeFileSync(
+      localeFile('en/shared.json'),
+      JSON.stringify({ ok: 'OK', loading: 'Loading...', secret: 'Top Secret' }),
+    );
+    const io = recordFs(() => harness.trigger('change', localeFile('en/shared.json')));
+
+    expect(readJson(productsScope).shared).toEqual({ secret: 'Top Secret' });
+    expect(io.written).toContain(productsScope);
+    expect(io.removed).toEqual([]);
+  });
+
+  it('an edit outside the default locale touches only that locale and never the types', () => {
+    fs.mkdirSync(path.join(tmpDir, 'locales/bg'), { recursive: true });
+    fs.writeFileSync(localeFile('bg/products.json'), JSON.stringify({ index: { heading: 'Продукти' } }));
+    const harness = sidecarHarness();
+    const bgScope = path.join(harness.publicAssetsDir, 'bg/_scope/products.json');
+
+    fs.writeFileSync(localeFile('bg/products.json'), JSON.stringify({ index: { heading: 'Всички продукти' } }));
+    const io = recordFs(() => harness.trigger('change', localeFile('bg/products.json')));
+
+    expect(readJson(bgScope)).toEqual({ products: { index: { heading: 'Всички продукти' } } });
+    expect(io.written).toEqual([bgScope]);
+  });
+
+  it('unlink removes that namespace\'s managed files and keeps the rest', () => {
+    const harness = sidecarHarness();
+    const scopeFile = path.join(harness.publicAssetsDir, 'en/_scope/products.json');
+    const dictFile = path.join(harness.publicAssetsDir, 'en/_dict/global.json');
+    const manifest = path.join(harness.publicAssetsDir, '.vite-bundled-i18n-dev-files.json');
+    expect(fs.existsSync(scopeFile)).toBe(true);
+
+    fs.rmSync(localeFile('en/products.json'));
+    const io = recordFs(() => harness.trigger('unlink', localeFile('en/products.json')));
+
+    expect(fs.existsSync(scopeFile)).toBe(false);
+    expect(readJson(manifest)).not.toContain(path.join('en', '_scope', 'products.json'));
+    expect(fs.existsSync(dictFile)).toBe(true);
+    expect(io.removed).toEqual([scopeFile]);
+  });
+
+  it('the middleware serves the fresh value after a change', () => {
+    const harness = createPluginHarness({ pages: ['src/pages/**/*.tsx'], defaultLocale: 'en' });
+    const fetchScope = () => JSON.parse(runMiddleware(harness.middleware, '/__i18n/en/_scope/products.json').response.body);
+    expect(fetchScope()).toEqual({ products: { index: { heading: 'All Products' } } });
+
+    fs.writeFileSync(
+      localeFile('en/products.json'),
+      JSON.stringify({ index: { heading: 'Fresh' }, show: { title: 'Product Details' } }),
+    );
+    harness.trigger('change', localeFile('en/products.json'));
+    expect(fetchScope()).toEqual({ products: { index: { heading: 'Fresh' } } });
+
+    // Even without a watcher event, a changed mtime/size invalidates the entry.
+    fs.writeFileSync(
+      localeFile('en/products.json'),
+      JSON.stringify({ index: { heading: 'Fresher still' }, show: { title: 'Product Details' } }),
+    );
+    expect(fetchScope()).toEqual({ products: { index: { heading: 'Fresher still' } } });
+  });
+
+  it('the middleware reuses parsed files between requests', () => {
+    const harness = createPluginHarness({ pages: ['src/pages/**/*.tsx'], defaultLocale: 'en' });
+    runMiddleware(harness.middleware, '/__i18n/en/_dict/global.json');
+
+    const io = recordFs(() => {
+      runMiddleware(harness.middleware, '/__i18n/en/_dict/global.json');
+      runMiddleware(harness.middleware, '/__i18n/en/products.index.json');
+    });
+    expect(io.read.filter((file) => file.startsWith(path.join(tmpDir, 'locales')))).toEqual([]);
+  });
+});

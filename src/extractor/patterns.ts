@@ -201,6 +201,55 @@ export function findTranslationCalls(
 
   // Pass 2: Walk entire AST to find useI18n destructuring and t() calls
   const keyFields = getKeyFields(options);
+
+  function resolveStaticKeys(keyArg: ts.Expression): string[] | undefined {
+    const direct = getStringValue(keyArg)
+      ?? (ts.isIdentifier(keyArg) ? literalConstants.get(keyArg.text) : undefined);
+    if (direct !== undefined) {
+      return [direct];
+    }
+
+    if (ts.isPropertyAccessExpression(keyArg) && ts.isIdentifier(keyArg.expression)) {
+      const objMap = constObjectMaps.get(keyArg.expression.text);
+      const value = objMap?.get(keyArg.name.text);
+      return value === undefined ? undefined : [value];
+    }
+
+    if (ts.isElementAccessExpression(keyArg) && ts.isIdentifier(keyArg.expression)) {
+      const objMap = constObjectMaps.get(keyArg.expression.text);
+      if (!objMap) return undefined;
+
+      const staticMember = keyArg.argumentExpression
+        ? getStringValue(keyArg.argumentExpression)
+        : undefined;
+      if (staticMember !== undefined) {
+        const value = objMap.get(staticMember);
+        return value === undefined ? undefined : [value];
+      }
+
+      return [...objMap.values()];
+    }
+
+    return undefined;
+  }
+
+  function pushStaticKeys(
+    keys: readonly string[],
+    line: number,
+    character: number,
+    fallback?: string,
+  ): void {
+    for (const key of keys) {
+      results.push({
+        key,
+        fallback,
+        dynamic: false,
+        line: line + 1,
+        column: character,
+      });
+    }
+  }
+
   function visit(node: ts.Node): void {
     if (
       ts.isVariableDeclaration(node) &&
@@ -249,48 +298,11 @@ export function findTranslationCalls(
       }
 
       const keyArg = args[0];
-      let staticKey = getStringValue(keyArg)
-        ?? (ts.isIdentifier(keyArg) ? literalConstants.get(keyArg.text) : undefined);
-
-      // Const object / enum property access: KEYS.active
-      if (staticKey === undefined && ts.isPropertyAccessExpression(keyArg) && ts.isIdentifier(keyArg.expression)) {
-        const objMap = constObjectMaps.get(keyArg.expression.text);
-        if (objMap) {
-          const value = objMap.get(keyArg.name.text);
-          if (value !== undefined) {
-            staticKey = value;
-          }
-        }
-      }
-
+      const staticKeys = resolveStaticKeys(keyArg);
       const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart());
 
-      // Const object / enum element access with dynamic index: KEYS[status]
-      if (staticKey === undefined && ts.isElementAccessExpression(keyArg) && ts.isIdentifier(keyArg.expression)) {
-        const objMap = constObjectMaps.get(keyArg.expression.text);
-        if (objMap) {
-          for (const value of objMap.values()) {
-            results.push({
-              key: value,
-              dynamic: false,
-              line: line + 1,
-              column: character,
-            });
-          }
-          ts.forEachChild(node, visit);
-          return;
-        }
-      }
-
-      if (staticKey !== undefined) {
-        // Static key
-        results.push({
-          key: staticKey,
-          fallback: extractFallback(args),
-          dynamic: false,
-          line: line + 1,
-          column: character,
-        });
+      if (staticKeys !== undefined) {
+        pushStaticKeys(staticKeys, line, character, extractFallback(args));
       } else {
         // Dynamic key
         const prefix = getStaticPrefix(keyArg);
@@ -311,46 +323,11 @@ export function findTranslationCalls(
       node.arguments.length > 0
     ) {
       const keyArg = node.arguments[0];
-      let staticKey = getStringValue(keyArg)
-        ?? (ts.isIdentifier(keyArg) ? literalConstants.get(keyArg.text) : undefined);
-
-      // Const object / enum property access: KEYS.active
-      if (staticKey === undefined && ts.isPropertyAccessExpression(keyArg) && ts.isIdentifier(keyArg.expression)) {
-        const objMap = constObjectMaps.get(keyArg.expression.text);
-        if (objMap) {
-          const value = objMap.get(keyArg.name.text);
-          if (value !== undefined) {
-            staticKey = value;
-          }
-        }
-      }
-
+      const staticKeys = resolveStaticKeys(keyArg);
       const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart());
 
-      // Const object / enum element access with dynamic index: KEYS[status]
-      if (staticKey === undefined && ts.isElementAccessExpression(keyArg) && ts.isIdentifier(keyArg.expression)) {
-        const objMap = constObjectMaps.get(keyArg.expression.text);
-        if (objMap) {
-          for (const value of objMap.values()) {
-            results.push({
-              key: value,
-              dynamic: false,
-              line: line + 1,
-              column: character,
-            });
-          }
-          ts.forEachChild(node, visit);
-          return;
-        }
-      }
-
-      if (staticKey !== undefined) {
-        results.push({
-          key: staticKey,
-          dynamic: false,
-          line: line + 1,
-          column: character,
-        });
+      if (staticKeys !== undefined) {
+        pushStaticKeys(staticKeys, line, character);
       } else {
         const prefix = getStaticPrefix(keyArg);
         results.push({
@@ -375,17 +352,15 @@ export function findTranslationCalls(
       node.arguments.length > 0
     ) {
       const keyArg = node.arguments[0];
-      const staticKey = getStringValue(keyArg)
-        ?? (ts.isIdentifier(keyArg) ? literalConstants.get(keyArg.text) : undefined);
+      const staticKeys = resolveStaticKeys(keyArg);
       // Only extract if it looks like a dotted translation key (has at least one dot)
-      if (staticKey !== undefined && staticKey.includes('.')) {
+      if (staticKeys !== undefined) {
         const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart());
-        results.push({
-          key: staticKey,
-          dynamic: false,
-          line: line + 1,
-          column: character,
-        });
+        pushStaticKeys(
+          staticKeys.filter((key) => key.includes('.')),
+          line,
+          character,
+        );
       }
     }
 

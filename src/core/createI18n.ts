@@ -55,7 +55,15 @@ function resolveI18nBase(config: I18nConfig): string {
   return config.publicBase ?? getInjectedI18nBase() ?? '/__i18n';
 }
 
-function getInjectedCompiledManifestUrl(): string | undefined {
+/**
+ * The build-injected compiled manifest URL.
+ *
+ * - a string: the build wrote compiled modules at that URL
+ * - `null`: the build ran and wrote none (`emitCompiled: false`, or shared
+ *   `compiled.enabled: false`)
+ * - `undefined`: no build define (dev server, tests, non-Vite bundlers)
+ */
+function getInjectedCompiledManifestUrl(): string | null | undefined {
   return typeof __VITE_I18N_COMPILED_MANIFEST__ !== 'undefined'
     ? __VITE_I18N_COMPILED_MANIFEST__
     : undefined;
@@ -65,7 +73,16 @@ function shouldUseCompiledRuntime(config: I18nConfig, manifestUrl?: string): boo
   if (config.compiled?.enabled === false) return false;
   if (config.compiled?.enabled === true) return true;
   if (isDevRuntime()) return false;
-  if (config.compiled?.enabled === 'auto') return !!manifestUrl;
+  // 'auto' and unset: only when compiled modules can exist. When the build
+  // says it wrote none, a derived URL (publicBase, resolveUrl) would point at
+  // a missing manifest; only an explicit manifestUrl or loader still counts.
+  if (
+    getInjectedCompiledManifestUrl() === null
+    && !config.compiled?.manifestUrl
+    && !config.compiled?.loadManifest
+  ) {
+    return false;
+  }
   return !!manifestUrl;
 }
 
@@ -147,7 +164,8 @@ export function createI18n(config: I18nConfig): I18nInstance {
     ? config.resolveUrl(config.locale, 'manifest', 'manifest')
     : (config.compiled?.manifestUrl
       ?? (config.publicBase ? `${i18nBase}/compiled/manifest.js` : undefined)
-      ?? getInjectedCompiledManifestUrl());
+      ?? getInjectedCompiledManifestUrl()
+      ?? undefined);
   const useCompiledRuntime = shouldUseCompiledRuntime(config, compiledManifestUrl);
   let compiledRuntimeActive = useCompiledRuntime;
 

@@ -1,5 +1,7 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { walkAll } from '../extractor/walker';
 import { generateBundles } from '../extractor/bundle-generator';
 import { writeTypes, writeRuntimeConst, runtimePathFromTypesPath } from '../extractor/type-generator';
@@ -239,6 +241,25 @@ function emitGeneratedPair(
   );
 }
 
+/** Emit framework-neutral page → scopes metadata beside CLI-generated bundles. */
+function emitScopeMapArtifact(
+  analysis: ProjectAnalysis,
+  config: CliConfig,
+  rootDir: string,
+  outDir: string,
+): void {
+  const scopeMap = buildScopeMap(analysis, {
+    rootDir,
+    defaultLocale: config.defaultLocale,
+    dictionaries: config.dictionaries,
+  });
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(outDir, 'scope-map.json'),
+    JSON.stringify(scopeMap, null, 2),
+  );
+}
+
 /**
  * Pad a string to the given width.
  */
@@ -338,6 +359,7 @@ export function generate(config: CliConfig): void {
   });
 
   emitGeneratedPair(analysis, config, localesDir, rootDir, typesOutPath);
+  emitScopeMapArtifact(analysis, config, rootDir, outDir);
 
   console.log(`Generated ${bundles.length} bundle(s):`);
   for (const b of bundles) {
@@ -434,6 +456,7 @@ export function build(config: CliConfig): void {
   });
 
   emitGeneratedPair(analysis, config, localesDir, rootDir, typesOutPath);
+  emitScopeMapArtifact(analysis, config, rootDir, outDir);
 
   console.log(`\nGenerated ${bundles.length} bundle(s)`);
   console.log(`Types written to ${typesOutPath}`);
@@ -488,6 +511,84 @@ export function build(config: CliConfig): void {
   console.log(
     `\nDone. ${analysis.routes.length} route(s), ${analysis.allKeys.length} unique key(s).`,
   );
+}
+
+const PACKAGED_SKILL_NAME = 'vite-bundled-i18n';
+
+export interface InstallSkillOptions {
+  /** Consumer project root. Defaults to `process.cwd()`. */
+  rootDir?: string;
+  /** Skills directory to install into. Defaults to `.agents/skills` under rootDir. */
+  targetDir?: string;
+  /** Install into `${CODEX_HOME:-~/.codex}/skills` instead of the project. */
+  global?: boolean;
+  /** Replace an existing installed skill directory. */
+  force?: boolean;
+  /** Suppress console output. */
+  quiet?: boolean;
+}
+
+export interface InstallSkillResult {
+  sourceDir: string;
+  destinationDir: string;
+  copied: boolean;
+  overwritten: boolean;
+}
+
+function getPackageRootDir(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+}
+
+function getCodexHome(): string {
+  return process.env.CODEX_HOME
+    ? path.resolve(process.env.CODEX_HOME)
+    : path.join(os.homedir(), '.codex');
+}
+
+function resolveSkillDestination(options: InstallSkillOptions): string {
+  const rootDir = options.rootDir ?? process.cwd();
+  const baseDir = options.global
+    ? path.join(getCodexHome(), 'skills')
+    : path.resolve(rootDir, options.targetDir ?? path.join('.agents', 'skills'));
+
+  return path.basename(baseDir) === PACKAGED_SKILL_NAME
+    ? baseDir
+    : path.join(baseDir, PACKAGED_SKILL_NAME);
+}
+
+export function installSkill(options: InstallSkillOptions = {}): InstallSkillResult {
+  const sourceDir = path.join(getPackageRootDir(), 'skills', PACKAGED_SKILL_NAME);
+  const destinationDir = resolveSkillDestination(options);
+  const force = options.force === true;
+  const existed = fs.existsSync(destinationDir);
+
+  if (!fs.existsSync(path.join(sourceDir, 'SKILL.md'))) {
+    throw new Error(
+      `vite-bundled-i18n: packaged skill not found at ${sourceDir}. ` +
+      'Reinstall the package or verify the npm tarball includes skills/**.',
+    );
+  }
+
+  if (existed) {
+    if (!force) {
+      if (!options.quiet) {
+        console.log(
+          `Skill already exists at ${destinationDir}. Pass --force to refresh it.`,
+        );
+      }
+      return { sourceDir, destinationDir, copied: false, overwritten: false };
+    }
+    fs.rmSync(destinationDir, { recursive: true, force: true });
+  }
+
+  fs.mkdirSync(path.dirname(destinationDir), { recursive: true });
+  fs.cpSync(sourceDir, destinationDir, { recursive: true });
+
+  if (!options.quiet) {
+    console.log(`Installed ${PACKAGED_SKILL_NAME} skill to ${destinationDir}`);
+  }
+
+  return { sourceDir, destinationDir, copied: true, overwritten: existed && force };
 }
 
 /**

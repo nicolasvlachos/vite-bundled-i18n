@@ -6,6 +6,7 @@ import { writeTypes, writeRuntimeConst, runtimePathFromTypesPath } from '../extr
 import { generateReports } from '../extractor/reports';
 import { generateBundles } from '../extractor/bundle-generator';
 import { compileAll } from '../extractor/compiler';
+import { createLocaleStore } from '../extractor/locale-store';
 import { walkAll } from '../extractor/walker';
 import type { ProjectAnalysis } from '../extractor/walker-types';
 import {
@@ -49,8 +50,25 @@ export interface I18nBuildPluginConfig {
   emitTypes?: boolean;
   /** Disable writing reports during `vite build`. */
   emitReports?: boolean;
-  /** Disable writing compiled modules during `vite build`. */
+  /**
+   * Write compiled modules during `vite build`.
+   *
+   * Defaults to `true`, unless the shared config says
+   * `compiled: { enabled: false }` (the runtime would never load them).
+   * Set it explicitly to override the shared config either way.
+   */
   emitCompiled?: boolean;
+  /**
+   * Indent the emitted translation bundle JSON (`__i18n/{locale}/*.json`).
+   *
+   * `false` writes minified JSON: identical content after `JSON.parse`,
+   * roughly 20–30% fewer raw bytes (about 10% after gzip) and faster
+   * parsing on slow devices. Reports, `scope-map.json` and dev-server responses are not
+   * affected.
+   *
+   * @default true
+   */
+  prettyBundles?: boolean;
   /**
    * Extraction cache control. Accepts `true` / `false` / options object.
    * See {@link CacheOptionInput}. Env vars take precedence.
@@ -107,6 +125,19 @@ export function resolveBuildPaths(options: EmitI18nBuildArtifactsOptions): Resol
     assetsOutDir,
     extractionScope,
   };
+}
+
+/**
+ * Whether this build writes compiled modules. `emitCompiled` is the explicit
+ * switch; when it's unset, the shared `compiled.enabled: false` turns them
+ * off, because a runtime configured that way never loads them.
+ */
+export function shouldEmitCompiled(
+  sharedConfig: Pick<I18nSharedConfig, 'compiled'>,
+  buildConfig: Pick<I18nBuildPluginConfig, 'emitCompiled'>,
+): boolean {
+  if (buildConfig.emitCompiled !== undefined) return buildConfig.emitCompiled;
+  return sharedConfig.compiled?.enabled !== false;
 }
 
 function joinPublicPath(base: string, relativePath: string): string {
@@ -321,7 +352,7 @@ export function emitGeneratedArtifacts(
 /**
  * Write bundle + compiled + report artifacts. Side-effect only.
  *
- * Respects the `emitReports` and `emitCompiled` flags. Returns the bundles
+ * Respects the `emitReports` flag and {@link shouldEmitCompiled}. Returns the bundles
  * and diagnostic warnings so the wrapper can report them.
  */
 export function emitBundlesArtifacts(
@@ -332,16 +363,23 @@ export function emitBundlesArtifacts(
   const { rootDir, sharedConfig, buildConfig } = options;
   const { localesDir, generatedOutDir, assetsOutDir } = resolved;
 
+  // One locale cache for this emit: bundles and compiled modules read and
+  // parse each locale file once between them. Created per call so watch
+  // mode and repeated builds always see the current files.
+  const localeStore = createLocaleStore(localesDir);
+
   const bundles = generateBundles(analysis, {
     localesDir,
     locales: buildConfig.locales,
     outDir: assetsOutDir,
     dictionaries: sharedConfig.dictionaries,
     crossNamespacePacking: sharedConfig.bundling?.crossNamespacePacking,
+    pretty: buildConfig.prettyBundles !== false,
+    localeStore,
   });
 
   let compiledOutDir: string | undefined;
-  if (buildConfig.emitCompiled !== false) {
+  if (shouldEmitCompiled(sharedConfig, buildConfig)) {
     compiledOutDir = path.join(assetsOutDir, 'compiled');
     compileAll(analysis, {
       localesDir,
@@ -350,6 +388,7 @@ export function emitBundlesArtifacts(
       outDir: compiledOutDir,
       dictionaries: sharedConfig.dictionaries,
       crossNamespacePacking: sharedConfig.bundling?.crossNamespacePacking,
+      localeStore,
     });
   }
 
@@ -360,6 +399,7 @@ export function emitBundlesArtifacts(
       buildConfig.defaultLocale,
       generatedOutDir,
       sharedConfig.dictionaries,
+      localeStore,
     );
 
     // scope-map.json — framework-agnostic index of "page id → scopes + dicts".
@@ -497,7 +537,12 @@ export function i18nBuildPlugin(
         define: {
           __VITE_I18N_DEV__: JSON.stringify(false),
           __VITE_I18N_DEVBAR__: JSON.stringify(false),
-          __VITE_I18N_COMPILED_MANIFEST__: JSON.stringify(manifestUrl),
+          // `null` tells the runtime this build wrote no compiled modules,
+          // so 'auto' / unset `compiled.enabled` fetch JSON bundles instead
+          // of importing a manifest that doesn't exist.
+          __VITE_I18N_COMPILED_MANIFEST__: JSON.stringify(
+            shouldEmitCompiled(sharedConfig, buildConfig) ? manifestUrl : null,
+          ),
           __VITE_I18N_BASE__: JSON.stringify(i18nBase),
         },
         resolve: {

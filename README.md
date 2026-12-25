@@ -546,6 +546,16 @@ If after that the key is _still_ missing, the issue is in the source — not the
 
 The CLI's `clean` command accepts repeatable `--extra-path` flags for project layouts that emit assets outside `.i18n/` (e.g. `--extra-path public/__i18n --extra-path public/build/__i18n`).
 
+### Codex skill for consumer apps
+
+The package also ships a Codex skill with setup guidance, best practices, API notes, and troubleshooting for consumer apps. Install it into the current app with:
+
+```bash
+npx vite-bundled-i18n install-skill
+```
+
+By default this copies the skill to `.agents/skills/vite-bundled-i18n`. Use `--global` to install into `${CODEX_HOME:-~/.codex}/skills`, `--target <skills-dir>` for a custom skills directory, and `--force` to refresh an existing copy.
+
 ## ESLint plugin
 
 `vite-bundled-i18n/eslint` ships five rules that catch the patterns the extractor cannot see — keys reached through aliases, props, member access, or runtime concatenation. Same package, optional peer dep on `eslint >= 8`, opt in via the subpath:

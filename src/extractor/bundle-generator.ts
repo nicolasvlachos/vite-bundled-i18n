@@ -4,6 +4,7 @@ import type { ProjectAnalysis } from './walker-types';
 import type { DictionaryConfig } from '../core/types';
 import { resolveDictionaryOwnership, keyMatchesPattern } from './dictionary-ownership';
 import { buildScopePlans } from './scope-bundles';
+import { localeStoreFor, type LocaleStore } from './locale-store';
 
 /**
  * Options for the bundle generator.
@@ -24,6 +25,21 @@ export interface BundleGeneratorOptions {
    * @default false
    */
   crossNamespacePacking?: boolean;
+  /**
+   * Indent bundle JSON (2 spaces). `false` writes minified JSON: same
+   * content after `JSON.parse`, fewer bytes to ship and parse.
+   *
+   * @default true
+   */
+  pretty?: boolean;
+  /**
+   * Per-run locale cache to share with other emitters in the same build
+   * (see `emitBundlesArtifacts`). Ignored when it was created for a
+   * different `localesDir`. A fresh store is created when omitted.
+   *
+   * @internal
+   */
+  localeStore?: LocaleStore;
 }
 
 /**
@@ -48,32 +64,68 @@ export interface GeneratedBundle {
  * namespace contributes no keys, never throws.
  */
 export function flattenKeys(data: object | null | undefined, prefix?: string): string[] {
-  if (data == null) return [];
   const keys: string[] = [];
+  flattenKeysInto(keys, data, prefix);
+  return keys;
+}
+
+/** {@link flattenKeys} into one accumulator instead of an array per level. */
+function flattenKeysInto(out: string[], data: object | null | undefined, prefix?: string): void {
+  if (data == null) return;
   for (const [k, v] of Object.entries(data)) {
     const fullKey = prefix ? `${prefix}.${k}` : k;
     if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
-      keys.push(...flattenKeys(v as object, fullKey));
+      flattenKeysInto(out, v as object, fullKey);
     } else {
-      keys.push(fullKey);
+      out.push(fullKey);
     }
   }
-  return keys;
+}
+
+/**
+ * Number of entries {@link flattenKeys} would return, without building the
+ * array.
+ */
+function countFlatKeys(data: object | null | undefined): number {
+  if (data == null) return 0;
+  let count = 0;
+  for (const v of Object.values(data)) {
+    if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+      count += countFlatKeys(v as object);
+    } else {
+      count++;
+    }
+  }
+  return count;
 }
 
 /**
  * Set a value at a dot-separated path in a nested object, creating
  * intermediate objects as needed.
+ *
+ * `owned` holds the containers this prune created. When the path runs into
+ * a container that isn't owned, a whole subtree of the input already sits
+ * at that path and holds this exact value, so there is nothing to write.
+ * Stopping there keeps the input untouched: parsed locale files are shared
+ * between scopes for the whole build.
  */
-function setNestedValue(obj: Record<string, unknown>, keyPath: string, value: unknown): void {
+function setNestedValue(
+  obj: Record<string, unknown>,
+  keyPath: string,
+  value: unknown,
+  owned: WeakSet<object>,
+): void {
   const parts = keyPath.split('.');
   let current: Record<string, unknown> = obj;
   for (let i = 0; i < parts.length - 1; i++) {
     const part = parts[i];
     if (!(part in current) || typeof current[part] !== 'object' || current[part] === null) {
-      current[part] = {};
+      const created: Record<string, unknown> = {};
+      owned.add(created);
+      current[part] = created;
     }
     current = current[part] as Record<string, unknown>;
+    if (!owned.has(current)) return;
   }
   current[parts[parts.length - 1]] = value;
 }
@@ -104,27 +156,14 @@ export function pruneNamespace(
   usedKeyPaths: string[],
 ): object {
   const result: Record<string, unknown> = {};
+  const owned = new WeakSet<object>([result]);
   for (const keyPath of usedKeyPaths) {
     const value = getNestedValue(fullData as Record<string, unknown>, keyPath);
     if (value !== undefined) {
-      setNestedValue(result, keyPath, value);
+      setNestedValue(result, keyPath, value, owned);
     }
   }
   return result;
-}
-
-/**
- * Read a namespace JSON file for a given locale.
- */
-function readNamespaceFile(
-  localesDir: string,
-  locale: string,
-  namespace: string,
-): Record<string, unknown> | null {
-  const filePath = path.join(localesDir, locale, `${namespace}.json`);
-  if (!fs.existsSync(filePath)) return null;
-  const content = fs.readFileSync(filePath, 'utf-8');
-  return JSON.parse(content) as Record<string, unknown>;
 }
 
 /**
@@ -136,6 +175,34 @@ export function generateBundles(
 ): GeneratedBundle[] {
   const { localesDir, locales, outDir, dictionaries, crossNamespacePacking } = options;
   const bundles: GeneratedBundle[] = [];
+  const serialize = options.pretty === false
+    ? (data: unknown) => JSON.stringify(data)
+    : (data: unknown) => JSON.stringify(data, null, 2);
+
+  // One store per run: each namespace file is read and parsed once, however
+  // many scopes reference it. The parsed objects are shared, never mutated.
+  const store = localeStoreFor(localesDir, options.localeStore);
+  const readNamespaceFile = (locale: string, namespace: string) => store.namespace(locale, namespace);
+
+  // Per parsed namespace: its flattened key list and key count.
+  const flatKeysCache = new WeakMap<object, string[]>();
+  const flatKeysOf = (data: object): string[] => {
+    let keys = flatKeysCache.get(data);
+    if (!keys) {
+      keys = flattenKeys(data);
+      flatKeysCache.set(data, keys);
+    }
+    return keys;
+  };
+  const keyCountCache = new WeakMap<object, number>();
+  const keyCountOf = (data: object): number => {
+    let count = keyCountCache.get(data);
+    if (count === undefined) {
+      count = flatKeysCache.get(data)?.length ?? countFlatKeys(data);
+      keyCountCache.set(data, count);
+    }
+    return count;
+  };
 
   const availableKeys = new Set<string>();
   for (const route of analysis.routes) {
@@ -162,13 +229,13 @@ export function generateBundles(
       const subKeys = scopeKeys
         .filter((key) => key.startsWith(`${plan.namespace}.`))
         .map((key) => key.slice(plan.namespace.length + 1));
-      const fullData = readNamespaceFile(localesDir, locale, plan.namespace);
+      const fullData = readNamespaceFile(locale, plan.namespace);
       if (fullData && subKeys.length > 0) {
         const pruned = pruneNamespace(fullData, [...new Set(subKeys)]);
         bundleData[plan.namespace] = pruned;
 
-        const availableCount = flattenKeys(fullData).length;
-        const keptCount = flattenKeys(pruned).length;
+        const availableCount = keyCountOf(fullData);
+        const keptCount = countFlatKeys(pruned);
         totalKeyCount += keptCount;
         totalPrunedCount += availableCount - keptCount;
       }
@@ -187,18 +254,18 @@ export function generateBundles(
             .map((key) => key.slice(extraNs.length + 1));
           if (extraSubKeys.length === 0) continue;
 
-          const extraFullData = readNamespaceFile(localesDir, locale, extraNs);
+          const extraFullData = readNamespaceFile(locale, extraNs);
           if (!extraFullData) continue;
 
           const pruned = pruneNamespace(extraFullData, [...new Set(extraSubKeys)]);
           bundleData[extraNs] = pruned;
-          totalKeyCount += flattenKeys(pruned).length;
+          totalKeyCount += countFlatKeys(pruned);
         }
       }
 
       const filePath = path.join(outDir, locale, `${plan.scope}.json`);
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      fs.writeFileSync(filePath, JSON.stringify(bundleData, null, 2));
+      fs.writeFileSync(filePath, serialize(bundleData));
 
       bundles.push({
         name: plan.scope,
@@ -244,11 +311,11 @@ export function generateBundles(
         let totalKeyCount = 0;
 
         for (const ns of matchedNamespaces) {
-          const fullData = readNamespaceFile(localesDir, locale, ns);
+          const fullData = readNamespaceFile(locale, ns);
           if (!fullData) continue;
 
           // Include ALL keys from the namespace that match include and don't match exclude
-          const allKeys = flattenKeys(fullData);
+          const allKeys = flatKeysOf(fullData);
           const includedKeys = allKeys.filter(subKey => {
             const fullKey = `${ns}.${subKey}`;
             const included = rule.include.some(pattern => keyMatchesPattern(fullKey, pattern));
@@ -261,12 +328,12 @@ export function generateBundles(
 
           const pruned = pruneNamespace(fullData, includedKeys);
           bundleData[ns] = pruned;
-          totalKeyCount += flattenKeys(pruned).length;
+          totalKeyCount += countFlatKeys(pruned);
         }
 
         const filePath = path.join(outDir, locale, '_dict', `${rule.name}.json`);
         fs.mkdirSync(path.dirname(filePath), { recursive: true });
-        fs.writeFileSync(filePath, JSON.stringify(bundleData, null, 2));
+        fs.writeFileSync(filePath, serialize(bundleData));
 
         bundles.push({
           name: `_dict/${rule.name}`,
@@ -300,7 +367,7 @@ export function generateBundles(
     }
 
     for (const locale of locales) {
-      const fullData = readNamespaceFile(localesDir, locale, sharedNs);
+      const fullData = readNamespaceFile(locale, sharedNs);
       if (!fullData) continue;
 
       const uniqueSubKeys = [...allSubKeys];
@@ -308,10 +375,10 @@ export function generateBundles(
 
       const filePath = path.join(outDir, locale, '_dict', `${sharedNs}.json`);
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      fs.writeFileSync(filePath, JSON.stringify(pruned, null, 2));
+      fs.writeFileSync(filePath, serialize(pruned));
 
-      const availableCount = flattenKeys(fullData).length;
-      const keptCount = flattenKeys(pruned).length;
+      const availableCount = keyCountOf(fullData);
+      const keptCount = countFlatKeys(pruned);
 
       bundles.push({
         name: `_dict/${sharedNs}`,

@@ -2,8 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ProjectAnalysis } from './walker-types';
 import type { DictionaryConfig } from '../core/types';
-import { resolveDictionaryOwnership } from './dictionary-ownership';
+import { resolveDictionaryOwnership, type DictionaryOwnership } from './dictionary-ownership';
 import { buildScopePlans } from './scope-bundles';
+import {
+  createLocaleStore,
+  flattenNamespaceInto,
+  localeStoreFor,
+  type LocaleStore,
+} from './locale-store';
 
 /**
  * Options for the module compiler.
@@ -26,6 +32,14 @@ export interface CompilerOptions {
    * @default false
    */
   crossNamespacePacking?: boolean;
+  /**
+   * Per-run locale cache to share with other emitters in the same build
+   * (see `emitBundlesArtifacts`). Ignored when it was created for a
+   * different `localesDir`. A fresh store is created when omitted.
+   *
+   * @internal
+   */
+  localeStore?: LocaleStore;
 }
 
 /**
@@ -49,24 +63,7 @@ export function flattenNamespace(
   prefix?: string,
 ): Map<string, string> {
   const result = new Map<string, string>();
-  const currentPrefix = prefix ? `${prefix}.` : `${namespace}.`;
-
-  for (const [key, value] of Object.entries(data)) {
-    const fullKey = `${currentPrefix}${key}`;
-    if (typeof value === 'string') {
-      result.set(fullKey, value);
-    } else if (typeof value === 'object' && value !== null) {
-      const nested = flattenNamespace(
-        namespace,
-        value as Record<string, unknown>,
-        fullKey,
-      );
-      for (const [k, v] of nested) {
-        result.set(k, v);
-      }
-    }
-  }
-
+  flattenNamespaceInto(result, data, prefix ? `${prefix}.` : `${namespace}.`);
   return result;
 }
 
@@ -103,56 +100,65 @@ export function generateCompiledModule(entries: Map<string, string>): string {
 }
 
 /**
- * Reads namespace JSON files for a locale and returns a combined flattened Map.
+ * Picks `keys` out of `map`, keeping `map`'s insertion order.
+ *
+ * Same result as scanning `map` and keeping the entries whose key is in
+ * `keys`, but costs O(|keys| log |keys|) instead of O(|map|): scope plans
+ * use a few dozen keys out of tens of thousands.
  */
-function buildLocaleMap(
-  localesDir: string,
-  locale: string,
-  namespaces: string[],
+function pickInMapOrder(
+  map: ReadonlyMap<string, string>,
+  index: ReadonlyMap<string, number>,
+  keys: Iterable<string>,
 ): Map<string, string> {
-  const combined = new Map<string, string>();
-  for (const ns of namespaces) {
-    const filePath = path.join(localesDir, locale, `${ns}.json`);
-    if (!fs.existsSync(filePath)) continue;
-    const data = JSON.parse(
-      fs.readFileSync(filePath, 'utf-8'),
-    ) as Record<string, unknown>;
-    const flat = flattenNamespace(ns, data);
-    for (const [k, v] of flat) {
-      combined.set(k, v);
-    }
+  const positions: number[] = [];
+  const byPosition = new Map<number, string>();
+  for (const key of keys) {
+    const position = index.get(key);
+    if (position === undefined || byPosition.has(position)) continue;
+    positions.push(position);
+    byPosition.set(position, key);
   }
-  return combined;
-}
+  positions.sort((a, b) => a - b);
 
-/**
- * Reads ALL namespace JSON files for a locale directory.
- */
-function buildFullLocaleMap(
-  localesDir: string,
-  locale: string,
-): Map<string, string> {
-  const localeDir = path.join(localesDir, locale);
-  if (!fs.existsSync(localeDir)) return new Map();
-  const files = fs.readdirSync(localeDir).filter((f) => f.endsWith('.json'));
-  const namespaces = files.map((f) => f.replace(/\.json$/, ''));
-  return buildLocaleMap(localesDir, locale, namespaces);
-}
-
-/**
- * Filters a map to only include entries whose keys are in the given set.
- */
-function filterMap(
-  map: Map<string, string>,
-  keys: Set<string>,
-): Map<string, string> {
   const result = new Map<string, string>();
-  for (const [k, v] of map) {
-    if (keys.has(k)) {
-      result.set(k, v);
-    }
+  for (const position of positions) {
+    const key = byPosition.get(position)!;
+    result.set(key, map.get(key)!);
   }
   return result;
+}
+
+/** {@link pickInMapOrder} over a locale's full map from the store. */
+function pickFromLocale(
+  store: LocaleStore,
+  locale: string,
+  keys: Iterable<string>,
+): Map<string, string> {
+  return pickInMapOrder(store.fullMap(locale), store.fullMapIndex(locale), keys);
+}
+
+/**
+ * Builds one dictionary module from already-loaded locale maps and an
+ * already-resolved ownership. Shared by {@link compileAll} and the public
+ * {@link generateDictionaryModule} wrapper so both emit the same bytes.
+ */
+function generateDictionaryModuleFrom(
+  store: LocaleStore,
+  ownership: DictionaryOwnership,
+  locale: string,
+  defaultLocale: string,
+  dictionaryName: string,
+): string {
+  const ownedKeys = ownership.dictionaryKeys.get(dictionaryName) ?? new Set<string>();
+  const localeMap = pickFromLocale(store, locale, ownedKeys);
+
+  if (locale !== defaultLocale) {
+    const defaultMap = pickFromLocale(store, defaultLocale, ownedKeys);
+    return generateCompiledModule(preResolveFallbacks(localeMap, defaultMap));
+  }
+
+  return generateCompiledModule(localeMap);
 }
 
 /**
@@ -166,19 +172,9 @@ export function generateDictionaryModule(
   dictionaries: Record<string, DictionaryConfig>,
   dictionaryName: string,
 ): string {
-  const fullAvailable = buildFullLocaleMap(localesDir, defaultLocale);
-  const ownership = resolveDictionaryOwnership(fullAvailable.keys(), dictionaries);
-  const ownedKeys = ownership.dictionaryKeys.get(dictionaryName) ?? new Set<string>();
-
-  const localeMap = filterMap(buildFullLocaleMap(localesDir, locale), ownedKeys);
-
-  if (locale !== defaultLocale) {
-    const defaultMap = filterMap(buildFullLocaleMap(localesDir, defaultLocale), ownedKeys);
-    const resolved = preResolveFallbacks(localeMap, defaultMap);
-    return generateCompiledModule(resolved);
-  }
-
-  return generateCompiledModule(localeMap);
+  const store = createLocaleStore(localesDir);
+  const ownership = resolveDictionaryOwnership(store.fullMap(defaultLocale).keys(), dictionaries);
+  return generateDictionaryModuleFrom(store, ownership, locale, defaultLocale, dictionaryName);
 }
 
 /**
@@ -234,10 +230,14 @@ export function compileAll(
 ): void {
   const { localesDir, locales, defaultLocale, outDir, dictionaries, crossNamespacePacking } = options;
 
+  // One store per run: each locale file is read, parsed and flattened once,
+  // however many scopes and dictionaries reuse it.
+  const store = localeStoreFor(localesDir, options.localeStore);
+
   fs.mkdirSync(outDir, { recursive: true });
 
   // Build the default locale full map for fallback resolution
-  const defaultFullMap = buildFullLocaleMap(localesDir, defaultLocale);
+  const defaultFullMap = store.fullMap(defaultLocale);
 
   // Determine which namespaces the routes reference
   const ownership = resolveDictionaryOwnership(defaultFullMap.keys(), dictionaries);
@@ -256,17 +256,21 @@ export function compileAll(
         }
       }
     }
+
+    // The default-locale slice is the same for every non-default locale.
+    let defaultFiltered: Map<string, string> | undefined;
+
     for (const locale of locales) {
       const localeDir = path.join(outDir, locale);
       fs.mkdirSync(localeDir, { recursive: true });
 
-      const localeMap = buildFullLocaleMap(localesDir, locale);
-      const filtered = filterMap(localeMap, usedKeys);
+      const filtered = pickFromLocale(store, locale, usedKeys);
 
-      const resolved =
-        locale !== defaultLocale
-          ? preResolveFallbacks(filtered, filterMap(defaultFullMap, usedKeys))
-          : filtered;
+      let resolved = filtered;
+      if (locale !== defaultLocale) {
+        defaultFiltered ??= pickFromLocale(store, defaultLocale, usedKeys);
+        resolved = preResolveFallbacks(filtered, defaultFiltered);
+      }
 
       const moduleSource = generateCompiledModule(resolved);
       fs.writeFileSync(
@@ -284,11 +288,11 @@ export function compileAll(
       fs.mkdirSync(dictDir, { recursive: true });
 
       for (const dictionaryName of Object.keys(dictionaries)) {
-        const dictModule = generateDictionaryModule(
-          localesDir,
+        const dictModule = generateDictionaryModuleFrom(
+          store,
+          ownership,
           locale,
           defaultLocale,
-          dictionaries,
           dictionaryName,
         );
         fs.writeFileSync(path.join(dictDir, `${dictionaryName}.js`), dictModule);
