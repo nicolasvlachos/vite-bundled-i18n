@@ -118,7 +118,7 @@ export function ProductPage() {
 }
 ```
 
-Use `useI18n()` without a scope only for dictionary-only UI such as app shells, nav, buttons, and footers.
+Use `useI18n()` without a scope for UI that only needs dictionaries (app shells, nav, buttons, footers), and in children of a page that already loads the scope.
 
 ## Vue Wiring
 

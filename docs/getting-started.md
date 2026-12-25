@@ -120,14 +120,14 @@ export default defineConfig({
 
 **Minified bundles:** pass `prettyBundles: false` to write the JSON bundles without indentation. Content is identical after `JSON.parse`; files are roughly 20–30% smaller raw (about 10% after gzip). The default is still indented output. Bundle URLs aren't content-hashed, so serve `__i18n/` with revalidation (e.g. `Cache-Control: no-cache` with ETags) or a short `max-age` so each deploy's bundles are picked up.
 
-**Devtools:** Pass `dev: { devBar: true }` to show the translation drawer during development. It displays per-page key usage, bundle efficiency, and missing translations without any server round-trips:
+**Devtools:** a drawer with per-page key usage, bundle efficiency, and missing translations. In React, put `<DevToolbar />` from `vite-bundled-i18n/react` inside `<I18nProvider>`. In Vue and vanilla apps, call [`mountI18nDevtools()`](./api.md#devtools). It only shows in development. To turn it off there too:
 
 ```ts
 i18nPlugin(i18nConfig, {
   pages: ['src/pages/**/*.tsx'],
   locales: ['en', 'bg'],
   defaultLocale: 'en',
-  dev: { devBar: true },
+  dev: { devBar: false },
 })
 ```
 
@@ -248,7 +248,7 @@ function Header() {
 }
 ```
 
-## 6.5. Vue integration
+## 6b. Vue integration
 
 Register the plugin on your Vue app:
 
@@ -331,7 +331,7 @@ export const nav = [{ label: t('global.nav.home') }]
 
 ## 9. Dynamic keys (unsafe patterns)
 
-The AST extractor works with **static string literals**. It cannot analyze dynamic keys — these are invisible at build time and will be missing from scope bundles.
+The AST extractor reads your source at build time. It ships every key it can work out from the code. Keys that only exist at runtime are invisible to it and will be missing from scope bundles.
 
 ### What works (static — extracted at build time)
 
@@ -340,21 +340,42 @@ t('products.index.heading')                    // ✅ literal string
 t('shared.actions.save')                       // ✅ literal string
 i18nKey('global.nav.home')                     // ✅ recognized helper
 const key = 'products.show.title' as const     // ✅ const assertion
+t(open ? 'cart.close' : 'cart.open')           // ✅ both keys
+tryGet('cart.note')                            // ✅ also `has`, `exists`, `get`, `require`
 ```
+
+### Templates and concatenation
+
+A key that is only partly known ships **every** key that fits it, as long as the known start contains the namespace:
+
+```ts
+t(`orders.status.${status}`)                   // ✅ all of orders.status.*
+t(`products.${page}.title`)                    // ✅ products.*.title
+t('products.' + action + '.label')             // ✅ products.*.label
+```
+
+This is convenient for small groups such as statuses. For a large namespace, `` t(`products.${key}`) `` puts the whole namespace in the bundle, so prefer listing the keys (option 2 below).
 
 ### What doesn't work (dynamic — invisible to the extractor)
 
 ```ts
-// ❌ Concatenated keys — extractor sees nothing
-t(`products.${page}.title`)
-t('products.' + action + '.label')
+// ❌ The namespace itself is unknown
+t(`${namespace}.title`)
 
-// ❌ Variable keys — not a string literal
+// ❌ The template is in a variable — write it inside t()
+const titleKey = `products.${page}.title`
+t(titleKey)
+
+// ❌ `t` under another name
+const translate = t
+translate('products.show.title')
+
+// ❌ The key comes from somewhere else
 const key = getKeyFromApi()
 t(key)
 
-// ❌ Computed from loops
-items.forEach(item => t(`items.${item.type}.name`))
+// ❌ `t.dynamic` opts out of extraction — declare its keys in `bundling.dynamicKeys`
+t.dynamic(key)
 ```
 
 ### How to handle dynamic keys safely
@@ -371,7 +392,7 @@ dictionaries: {
 }
 ```
 
-Now `t('items.weapon.name')` works even though the extractor can't see which `item.type` values exist — the entire `items.*` namespace is preloaded.
+Now `t(item.nameKey)` works for any `items.*` key, even though the extractor can't see which ones the data contains — the entire `items.*` namespace is preloaded.
 
 **Option 2: Enumerate the possible keys.** If the set is known, list them so the extractor finds them:
 
@@ -386,6 +407,18 @@ const STATUS_KEYS = {
 function StatusBadge({ status }: { status: keyof typeof STATUS_KEYS }) {
   const { t } = useI18n('users.index')
   return <span>{t(STATUS_KEYS[status])}</span>
+}
+```
+
+This works when the object has `as const` and is at the top level of the same file. For keys that several files share, mark each one with `i18nKey()`, which is found in every file a page imports:
+
+```ts
+// status-keys.ts
+import { i18nKey } from 'vite-bundled-i18n'
+
+export const STATUS_KEYS = {
+  active: i18nKey('users.status.active'),
+  inactive: i18nKey('users.status.inactive'),
 }
 ```
 
@@ -425,7 +458,9 @@ const columns = [
 
 ### The rule of thumb
 
-If the extractor can see the key as a string literal at build time, it works. If the key is computed at runtime, use a dictionary to ensure availability.
+If the whole key, or a start that contains its namespace, is written in the code, it works. If the key only exists at runtime, use a dictionary or [`bundling.dynamicKeys`](./api.md#bundlingdynamickeys).
+
+Two tools find what slipped through: the [ESLint plugin](../README.md#eslint-plugin) while you type, and [`bundling.strictExtraction`](./api.md#bundlingstrictextraction) during the build.
 
 ## 10. Loading strategies
 
@@ -494,7 +529,7 @@ const { translations, scriptTag } = await initServerI18n(config, 'products.show'
 ```
 
 ```tsx
-// Client — I18nProvider auto-detects window.__I18N_RESOURCES__
+// Client — I18nProvider finds the data from scriptTag by itself
 <I18nProvider instance={i18n}>
   <App />
 </I18nProvider>
@@ -543,6 +578,7 @@ __i18n/compiled/en/_dict/global.js → import() → flat Map
 - Browser caches modules natively (304 responses, disk cache)
 - Code-split by the bundler like any other JS module
 - Falls back to JSON automatically if module loading fails
+- Works under a Content Security Policy without `'unsafe-eval'`. `script-src` has to allow the origin that serves `__i18n/`, and `connect-src` too for the JSON fallback
 
 ### Controlling the mode
 
@@ -606,8 +642,9 @@ The build pipeline writes:
 - `stats.json`
 - `overlap.json`
 - `ownership.json`
+- `strict-extraction-report.json`
 
-`ownership.json` explains dictionary ownership, collisions, and unowned keys.
+They are in `.i18n/`. Start with `missing.json` (keys in the code without a translation) and `unused.json` (translations no page uses). `ownership.json` explains dictionary ownership, collisions, and unowned keys.
 
 ## 13. Cache
 
@@ -625,6 +662,8 @@ cache: {
   },
 }
 ```
+
+With `eviction: 'lru'`, the least recently used translations are dropped once a limit is exceeded. In React and Vue, eviction never drops what mounted `useI18n()` components use, nor the dictionaries they rely on. A page that needs more than the limits allow keeps all of it, and the cache goes back within its limits the next time something loads after those components are gone.
 
 Useful instance APIs:
 
@@ -669,15 +708,20 @@ Client (Vue):
 app.use(createI18nPlugin(i18n))
 ```
 
-Both adapters automatically detect `window.__I18N_RESOURCES__` injected by the server's `scriptTag` and hydrate without any extra configuration.
+Both adapters automatically find the translations in the server's `scriptTag` and hydrate without any extra configuration. The tag holds data and no code, so a strict Content Security Policy needs no nonce for it.
 
 ## 15. Package entries
 
 | Entry | Purpose |
 |-------|---------|
 | `vite-bundled-i18n` | Core runtime, config helpers, type utilities |
-| `vite-bundled-i18n/react` | `I18nProvider`, `useI18n`, `I18nBoundary`, `DevToolbar` |
-| `vite-bundled-i18n/vue` | `createI18nPlugin`, `useI18n` |
+| `vite-bundled-i18n/react` | `I18nProvider`, `useI18n`, `I18nBoundary`, `GateBoundary`, `useGate`, `DevToolbar` |
+| `vite-bundled-i18n/vue` | `createI18nPlugin`, `useI18n`, `useGate` |
 | `vite-bundled-i18n/vanilla` | `getTranslations`, `initI18n` |
 | `vite-bundled-i18n/server` | `initServerI18n` (SSR) |
 | `vite-bundled-i18n/plugin` | Vite plugin (`i18nPlugin`) |
+| `vite-bundled-i18n/generated` | Generated types, `PAGE_SCOPE_MAP` |
+| `vite-bundled-i18n/testing` | `createTestI18n`, `I18nTestProvider`, `createI18nTestPlugin` |
+| `vite-bundled-i18n/eslint` | ESLint rules |
+
+Next: the [API reference](./api.md) covers every option, the CLI and testing.

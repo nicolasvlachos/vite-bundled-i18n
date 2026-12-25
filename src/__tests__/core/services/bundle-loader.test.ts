@@ -407,6 +407,53 @@ describe('createBundleLoader', () => {
       expect(cache.isDictionaryLoaded('en', 'admin')).toBe(true);
     });
 
+    it('requests all dictionaries at once instead of one after another', async () => {
+      const resolvers: Array<() => void> = [];
+      mockFetch.mockImplementation((url: string) => new Promise((resolve) => {
+        resolvers.push(() => resolve(jsonResponse(
+          url.includes('_dict/core') ? { shared: { ok: 'OK' } } : { admin: { dashboard: 'Dashboard' } },
+        )));
+      }));
+
+      const load = loader.loadAllDictionaries('en');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      resolvers.forEach((resolve) => resolve());
+      await load;
+      expect(cache.isDictionaryLoaded('en', 'core')).toBe(true);
+      expect(cache.isDictionaryLoaded('en', 'admin')).toBe(true);
+    });
+
+    it('applies dictionaries in declaration order even when a later one arrives first', async () => {
+      let releaseCore!: () => void;
+      mockFetch.mockImplementation((url: string) => (
+        url.includes('_dict/core')
+          ? new Promise((resolve) => {
+            releaseCore = () => resolve(jsonResponse({ shared: { ok: 'from core' } }));
+          })
+          : Promise.resolve(jsonResponse({ shared: { ok: 'from admin' } }))
+      ));
+
+      const load = loader.loadAllDictionaries('en');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      releaseCore();
+      await load;
+
+      expect(cache.getResource('en', 'shared')).toEqual({ ok: 'from admin' });
+    });
+
+    it('still applies the other dictionaries when one fails, then rejects', async () => {
+      mockFetch.mockImplementation((url: string) => Promise.resolve(
+        url.includes('_dict/core') ? failResponse(404) : jsonResponse({ admin: { dashboard: 'Dashboard' } }),
+      ));
+
+      await expect(loader.loadAllDictionaries('en')).rejects.toThrow('404');
+
+      expect(cache.isDictionaryLoaded('en', 'core')).toBe(false);
+      expect(cache.isDictionaryLoaded('en', 'admin')).toBe(true);
+    });
+
     it('does nothing when no dictionaries are configured', async () => {
       const noDictLoader = createBundleLoader(
         { locale: 'en', defaultLocale: 'en', localesDir: '/locales' },
@@ -484,6 +531,30 @@ describe('createBundleLoader', () => {
       expect(compiledLoader.loadScope).toHaveBeenCalledWith('en', 'products');
       expect(mockFetch).not.toHaveBeenCalled();
       expect(cache.isScopeLoaded('en', 'products')).toBe(true);
+    });
+
+    it('evicts nothing after a compiled module, which does not add to the cache', async () => {
+      const compiledLoader = {
+        loadDictionary: vi.fn().mockResolvedValue(true),
+        loadScope: vi.fn().mockResolvedValue(true),
+      };
+      const smallCache = createCacheManager({
+        ...BASE_CONFIG,
+        cache: { runtime: { eviction: 'lru', maxNamespaces: 1 } },
+      });
+      smallCache.addResources('en', 'orders', { title: 'Orders' });
+      smallCache.addResources('en', 'invoices', { title: 'Invoices' });
+
+      const compiledBundleLoader = createBundleLoader(
+        BASE_CONFIG,
+        smallCache,
+        I18N_BASE,
+        { compiledLoader, onFetchError },
+      );
+      await compiledBundleLoader.loadScope('en', 'products');
+      await compiledBundleLoader.loadDictionary('en', 'core');
+
+      expect(smallCache.getLoadedNamespaces('en')).toEqual(['orders', 'invoices']);
     });
   });
 

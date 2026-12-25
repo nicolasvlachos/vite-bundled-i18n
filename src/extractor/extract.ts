@@ -1,5 +1,6 @@
-import ts from 'typescript';
-import { collectImports } from './ast-utils';
+import type ts from 'typescript';
+import { collectDynamicImports, collectImports } from './ast-utils';
+import { loadTypeScript } from './lazy-typescript';
 import { findTranslationCalls, extractScopes } from './patterns';
 import type { ExtractionOptions, ExtractionResult } from './types';
 
@@ -25,9 +26,10 @@ export function extractKeys(
   const opts: ExtractionOptions = { ...DEFAULT_OPTIONS, ...options };
 
   if (!source.trim()) {
-    return { filePath: opts.filePath, scopes: [], keys: [], imports: [] };
+    return { filePath: opts.filePath, scopes: [], keys: [], imports: [], dynamicImports: [] };
   }
 
+  const ts = loadTypeScript();
   let sourceFile: ts.SourceFile;
   try {
     sourceFile = ts.createSourceFile(
@@ -39,17 +41,19 @@ export function extractKeys(
     );
   } catch {
     console.warn('vite-bundled-i18n: Failed to parse ' + opts.filePath);
-    return { filePath: opts.filePath, scopes: [], keys: [], imports: [] };
+    return { filePath: opts.filePath, scopes: [], keys: [], imports: [], dynamicImports: [] };
   }
 
   const keys = findTranslationCalls(sourceFile, opts);
   const scopes = extractScopes(sourceFile, opts.hookSources);
   const imports = collectImports(sourceFile);
+  const dynamicImports = collectDynamicImports(sourceFile);
 
   return {
     filePath: opts.filePath,
     scopes,
     keys,
     imports,
+    dynamicImports,
   };
 }

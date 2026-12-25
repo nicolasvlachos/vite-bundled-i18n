@@ -1,6 +1,8 @@
 import { useEffect, useState, useMemo, type ReactNode } from 'react';
 import { I18nContext } from './context';
 import { setGlobalInstance } from '../core/t';
+import { hydrate, takeServerData } from '../core/server-data';
+import { addUser } from '../core/translation-subscription';
 import type { I18nInstance, NestedTranslations } from '../core/types';
 
 /**
@@ -46,8 +48,8 @@ export interface I18nProviderProps {
  *
  * On mount, it sets the global i18n instance and loads all dictionary
  * bundles (one HTTP request per named dictionary, in declaration order).
- * Re-renders children when dictionaries finish loading and when the
- * locale changes.
+ * Shows children when dictionaries finish loading. Components that call
+ * `useI18n` update on their own when their translations or the locale change.
  *
  * @example
  * ```tsx
@@ -65,15 +67,6 @@ export interface I18nProviderProps {
  * }
  * ```
  */
-interface WindowWithI18n extends Window {
-  __I18N_RESOURCES__?: {
-    locale: string;
-    resources: Record<string, NestedTranslations>;
-    scopes?: string[];
-    dictionaries?: string[];
-  };
-}
-
 export function I18nProvider({
   instance,
   children,
@@ -82,47 +75,19 @@ export function I18nProvider({
   serverDictionaries,
   fallback,
   preloadScopes,
-  eager = false,
+  eager,
 }: I18nProviderProps) {
-  function applyHydratedState(
-    locale: string,
-    resources: Record<string, NestedTranslations>,
-    scopes?: string[],
-    dictionaries?: string[],
-  ): void {
-    for (const [namespace, data] of Object.entries(resources)) {
-      instance.addResources(locale, namespace, data);
-    }
-    for (const scope of scopes ?? []) {
-      instance.markScopeLoaded(locale, scope);
-    }
-    for (const dictionary of dictionaries ?? []) {
-      instance.markDictionaryLoaded(locale, dictionary);
-    }
-  }
-
   // Hydrate from SSR data synchronously (before first render)
-  const [hydrated] = useState(() => {
-    if (serverResources) {
-      const locale = instance.getLocale();
-      applyHydratedState(locale, serverResources, serverScopes, serverDictionaries);
-      return true;
-    }
-
-    const win = typeof window !== 'undefined' ? (window as WindowWithI18n) : undefined;
-    if (win?.__I18N_RESOURCES__) {
-      const serverData = win.__I18N_RESOURCES__;
-      applyHydratedState(
-        serverData.locale,
-        serverData.resources,
-        serverData.scopes,
-        serverData.dictionaries,
-      );
-      delete win.__I18N_RESOURCES__;
-      return true;
-    }
-
-    return false;
+  useState(() => {
+    const serverData = serverResources
+      ? {
+          locale: instance.getLocale(),
+          resources: serverResources,
+          scopes: serverScopes,
+          dictionaries: serverDictionaries,
+        }
+      : takeServerData();
+    if (serverData) hydrate(instance, serverData);
   });
 
   // Track whether dictionaries have been loaded (Phase 1)
@@ -130,60 +95,41 @@ export function I18nProvider({
     return areDictionariesReady(instance);
   });
 
-  const [version, setVersion] = useState(hydrated ? 1 : 0);
-
   useEffect(() => {
     setGlobalInstance(instance);
 
-    const unsubLocale = instance.onLocaleChange(() => {
-      setDictsReady(areDictionariesReady(instance));
-      setVersion((v) => v + 1);
-    });
-    const unsubResources = instance.onResourcesChange(() => {
-      setDictsReady(areDictionariesReady(instance));
-      setVersion((v) => v + 1);
-    });
+    const updateDictsReady = () => setDictsReady(areDictionariesReady(instance));
+    const stops = [
+      instance.onLocaleChange(updateDictsReady),
+      instance.onResourcesChange(updateDictsReady),
+      // Dictionaries are needed as soon as this is mounted, also while no
+      // component is, because they are still loading.
+      addUser(instance, (report) => report(instance.getLocale(), '')),
+    ];
 
     const locale = instance.getLocale();
     const promises: Promise<void>[] = [];
 
     // Phase 1: Load dictionaries when they're not already available.
-    if (!dictsReady) {
-      if (instance.getDictionaryNames().length > 0) {
-        promises.push(instance.loadAllDictionaries(locale));
-      }
-    }
+    if (!dictsReady) promises.push(instance.loadAllDictionaries(locale));
 
     // Eagerly preload scopes (runs regardless of dict state)
-    if (preloadScopes && preloadScopes.length > 0) {
-      for (const scope of preloadScopes) {
-        if (!instance.isScopeLoaded(locale, scope)) {
-          promises.push(instance.loadScope(locale, scope));
-        }
+    for (const scope of preloadScopes ?? []) {
+      if (!instance.isScopeLoaded(locale, scope)) {
+        promises.push(instance.loadScope(locale, scope));
       }
     }
 
     if (promises.length > 0) {
-      Promise.all(promises)
-        .then(() => {
-          setDictsReady(areDictionariesReady(instance));
-          setVersion((v) => v + 1);
-        })
-        .catch(() => {
-          setDictsReady(areDictionariesReady(instance));
-          setVersion((v) => v + 1);
-        });
+      Promise.all(promises).then(updateDictsReady, updateDictsReady);
     }
 
-    return () => {
-      unsubLocale();
-      unsubResources();
-    };
+    return () => stops.forEach((stop) => stop());
   }, [dictsReady, instance, preloadScopes]);
 
   const contextValue = useMemo(
-    () => ({ instance, version, dictsReady }),
-    [dictsReady, instance, version],
+    () => ({ instance, dictsReady }),
+    [dictsReady, instance],
   );
 
   // Gate rendering until dictionaries are ready (unless eager mode)
@@ -191,22 +137,18 @@ export function I18nProvider({
 
   return (
     <I18nContext.Provider value={contextValue}>
-      <>{showChildren ? children : fallback}</>
+      {showChildren ? children : fallback}
     </I18nContext.Provider>
   );
 }
 
 function areDictionariesReady(instance: I18nInstance): boolean {
-  const dictNames = instance.getDictionaryNames();
-  if (dictNames.length === 0) return true;
-
   const locale = instance.getLocale();
-  const loadedDictionaries = instance.getLoadedDictionaries(locale);
-  if (dictNames.every((name) => loadedDictionaries.includes(name))) {
-    return true;
-  }
+  const loaded = instance.getLoadedDictionaries(locale);
+  if (instance.getDictionaryNames().every((name) => loaded.includes(name))) return true;
 
-  const dictionaryNamespaces = instance.getDictionaryNamespaces();
-  return dictionaryNamespaces.length > 0
-    && dictionaryNamespaces.every((namespace) => instance.isNamespaceLoaded(locale, namespace));
+  // Server data can bring the texts without saying which dictionaries they are.
+  const namespaces = instance.getDictionaryNamespaces();
+  return namespaces.length > 0
+    && namespaces.every((namespace) => instance.isNamespaceLoaded(locale, namespace));
 }

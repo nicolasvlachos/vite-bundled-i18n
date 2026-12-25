@@ -4,7 +4,8 @@ import type { ProjectAnalysis } from './walker-types';
 import type { DictionaryConfig } from '../core/types';
 import { resolveDictionaryOwnership, keyMatchesPattern } from './dictionary-ownership';
 import { buildScopePlans } from './scope-bundles';
-import { localeStoreFor, type LocaleStore } from './locale-store';
+import { flattenNamespaceInto, localeStoreFor, type LocaleStore } from './locale-store';
+import { collectUsedKeys, createDynamicKeyMatcher, type NamespaceKeys } from './template-keys';
 
 /**
  * Options for the bundle generator.
@@ -204,14 +205,17 @@ export function generateBundles(
     return count;
   };
 
-  const availableKeys = new Set<string>();
-  for (const route of analysis.routes) {
-    for (const key of route.keys) {
-      if (!key.dynamic) {
-        availableKeys.add(key.key);
-      }
+  // Keys any locale has: a template key must also find the ones the default
+  // locale is missing.
+  const localeKeysOf: NamespaceKeys = (namespace) => {
+    const keys = new Map<string, string>();
+    for (const locale of locales) {
+      const data = readNamespaceFile(locale, namespace);
+      if (data) flattenNamespaceInto(keys, data, `${namespace}.`);
     }
-  }
+    return keys.keys();
+  };
+  const availableKeys = collectUsedKeys(analysis, localeKeysOf);
   const ownership = resolveDictionaryOwnership(availableKeys, dictionaries);
   const hasNamedDictionaries = ownership.rules.length > 0;
   const sharedNsSet = hasNamedDictionaries ? new Set<string>() : new Set(analysis.sharedNamespaces);
@@ -349,19 +353,16 @@ export function generateBundles(
   }
 
   // Legacy shared-namespace dictionary bundles
+  const matchDynamicKey = createDynamicKeyMatcher(localeKeysOf);
   for (const sharedNs of analysis.sharedNamespaces) {
     // Collect ALL keys used across ALL routes for this namespace
     const allSubKeys = new Set<string>();
+    const prefix = `${sharedNs}.`;
     for (const route of analysis.routes) {
       for (const key of route.keys) {
-        const dotIndex = key.key.indexOf('.');
-        if (dotIndex === -1) continue;
-        const ns = key.key.substring(0, dotIndex);
-        if (ns === sharedNs) {
-          const subKey = key.dynamic && key.staticPrefix
-            ? key.staticPrefix.substring(dotIndex + 1)
-            : key.key.substring(dotIndex + 1);
-          allSubKeys.add(subKey);
+        if (!key.key.startsWith(prefix)) continue;
+        for (const usedKey of key.dynamic ? matchDynamicKey(key) : [key.key]) {
+          allSubKeys.add(usedKey.slice(prefix.length));
         }
       }
     }

@@ -11,7 +11,8 @@ interface RuntimeGlobal {
   __VITE_I18N_DEV__?: boolean;
 }
 
-interface HmrClient {
+/** The part of Vite's HMR client used here. */
+export interface HmrClient {
   on?: (event: string, callback: (payload: I18nDevUpdatePayload) => void) => void;
 }
 
@@ -73,4 +74,15 @@ export function isDevRuntime(): boolean {
   }
 
   return Boolean(getHmrClient());
+}
+
+/**
+ * Whether the devtools drawer may be shown. Follows the plugin's `devBar`
+ * option when the build injected it, otherwise {@link isDevRuntime}.
+ */
+export function isDevBarEnabled(): boolean {
+  if (typeof __VITE_I18N_DEVBAR__ !== 'undefined') {
+    return __VITE_I18N_DEVBAR__;
+  }
+  return isDevRuntime();
 }

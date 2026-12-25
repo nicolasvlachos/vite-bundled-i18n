@@ -297,7 +297,98 @@ describe('findTranslationCalls', () => {
   });
 });
 
+describe('findTranslationCalls — keys picked at runtime', () => {
+  const inHook = (body: string) => parse(`
+    import { useI18n } from 'vite-bundled-i18n/react';
+    export function C({ on, key }) {
+      const { t, tryGet, require: need, has, exists: known } = useI18n('cart.show');
+      ${body}
+    }
+  `);
+  const staticKeys = (body: string) =>
+    findTranslationCalls(inHook(body), globalOpts).filter((c) => !c.dynamic).map((c) => c.key);
+
+  it('extracts both branches of a ternary', () => {
+    expect(staticKeys("t(on ? 'cart.show.on' : 'cart.show.off')"))
+      .toEqual(['cart.show.on', 'cart.show.off']);
+  });
+
+  it('extracts every branch of a nested, parenthesised ternary', () => {
+    expect(staticKeys("t(on ? 'cart.a' : (key ? 'cart.b' : 'cart.c'))"))
+      .toEqual(['cart.a', 'cart.b', 'cart.c']);
+  });
+
+  it('keeps the known branch and flags the unknown one as dynamic', () => {
+    const calls = findTranslationCalls(inHook("t(on ? 'cart.show.on' : key)"), globalOpts);
+    expect(calls.map(({ key, dynamic }) => ({ key, dynamic }))).toEqual([
+      { key: 'cart.show.on', dynamic: false },
+      { key: '*', dynamic: true },
+    ]);
+  });
+
+  it('extracts the default of ?? and ||', () => {
+    expect(staticKeys("t(key ?? 'cart.show.none'); t(key || 'cart.show.empty');"))
+      .toEqual(['cart.show.none', 'cart.show.empty']);
+  });
+
+  it('looks through type assertions', () => {
+    expect(staticKeys("t('cart.a' as const); t('cart.b' satisfies string); t(('cart.c')!); t(('cart.d') as any);"))
+      .toEqual(['cart.a', 'cart.b', 'cart.c', 'cart.d']);
+  });
+
+  it('follows a constant that holds a ternary', () => {
+    expect(staticKeys("const label = on ? 'cart.show.on' : 'cart.show.off'; t(label);"))
+      .toEqual(['cart.show.on', 'cart.show.off']);
+  });
+
+  it('extracts keys from tryGet, require, has and exists', () => {
+    expect(staticKeys("tryGet('cart.a'); need('cart.b'); has('cart.c'); known('cart.d');"))
+      .toEqual(['cart.a', 'cart.b', 'cart.c', 'cart.d']);
+  });
+
+  it('marks keys that are allowed to be absent as optional', () => {
+    const calls = findTranslationCalls(
+      inHook("t('cart.t'); tryGet('cart.a'); need('cart.b'); has('cart.c'); known('cart.d');"),
+      globalOpts,
+    );
+    expect(calls.filter((c) => c.optional).map((c) => c.key)).toEqual(['cart.a', 'cart.c', 'cart.d']);
+  });
+
+  it('ignores require() that does not come from useI18n', () => {
+    const sf = parse("const x = require('./legacy.config'); has('some.thing'); tryGet('some.other');");
+    expect(findTranslationCalls(sf, globalOpts)).toEqual([]);
+  });
+
+  it('reads as-const objects that also use satisfies', () => {
+    const sf = parse(`
+      import { t } from 'vite-bundled-i18n';
+      const LABELS = { a: 'cart.a', b: 'cart.b' } as const satisfies Record<string, string>;
+      t(LABELS.a); t(LABELS[x]);
+    `);
+    expect(findTranslationCalls(sf, globalOpts).map((c) => c.key)).toEqual(['cart.a', 'cart.a', 'cart.b']);
+  });
+
+  it('extracts ternaries in key fields', () => {
+    const sf = parse("const item = { labelKey: on ? 'cart.a' : 'cart.b' };");
+    expect(findTranslationCalls(sf, globalOpts).map((c) => c.key)).toEqual(['cart.a', 'cart.b']);
+  });
+
+  it('records the fixed parts of template and concatenated keys', () => {
+    const parts = (body: string) =>
+      findTranslationCalls(inHook(body), globalOpts).map((c) => c.staticParts);
+    expect(parts('t(`status.${key}`)')).toEqual([['status.', '']]);
+    expect(parts('t(`cart.${key}.title`)')).toEqual([['cart.', '.title']]);
+    expect(parts("t('cart.' + key + '.title')")).toEqual([['cart.', '.title']]);
+    expect(parts('t(`${key}.title`)')).toEqual([undefined]);
+  });
+});
+
 describe('extractScopes', () => {
+  it('extracts scope from the Vue composable', () => {
+    const sf = parse("import { useI18n } from 'vite-bundled-i18n/vue';\nuseI18n('products.show');");
+    expect(extractScopes(sf)).toEqual(['products.show']);
+  });
+
   it('extracts scope from useI18n call', () => {
     const sf = parse("import { useI18n } from 'vite-bundled-i18n/react';\nfunction P() { const { t } = useI18n('products.show'); }");
     expect(extractScopes(sf)).toEqual(['products.show']);

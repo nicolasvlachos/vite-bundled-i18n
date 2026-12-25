@@ -1,5 +1,6 @@
 import type { ExtractedKey } from './types';
 import type { ExtractionCache } from './extraction-cache';
+import type { ImportAlias } from './import-resolver';
 
 /**
  * Options for the import graph walker.
@@ -23,6 +24,11 @@ export interface WalkerOptions {
    * `I18nSharedConfig.extraction.keyFields`.
    */
   keyFields?: string[];
+  /**
+   * `resolve.alias` of the Vite config. Aliases in tsconfig are always read
+   * and don't need to be listed here.
+   */
+  aliases?: readonly ImportAlias[];
   /**
    * Optional extraction cache. When provided, per-file AST parses are
    * skipped for entries whose mtime + size match disk. See

@@ -24,17 +24,10 @@ export function resolveArgs(
 ): ResolvedArgs {
   const [key, second, third] = args;
 
-  if (second == null) {
-    return { key, params: undefined, fallback: undefined };
-  }
-
-  if (typeof second === 'string') {
-    return { key, params: undefined, fallback: second };
-  }
-
-  if (typeof second === 'object' && !Array.isArray(second)) {
-    return { key, params: second, fallback: third };
-  }
-
-  return { key, params: undefined, fallback: undefined };
+  const params = second && typeof second === 'object' && !Array.isArray(second) ? second : undefined;
+  return {
+    key,
+    params,
+    fallback: typeof second === 'string' ? second : params && third,
+  };
 }

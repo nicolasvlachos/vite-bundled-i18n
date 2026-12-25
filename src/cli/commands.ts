@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { ImportAlias } from '../extractor/import-resolver';
 import { walkAll } from '../extractor/walker';
 import { generateBundles } from '../extractor/bundle-generator';
 import { writeTypes, writeRuntimeConst, runtimePathFromTypesPath } from '../extractor/type-generator';
@@ -99,6 +100,11 @@ export interface CliConfig {
     dir?: string;
     persist?: boolean;
   };
+  /**
+   * Import aliases of the project's Vite config. The CLI fills this in; it is
+   * not an option for `i18n.config.json`.
+   */
+  viteAliases?: readonly ImportAlias[];
 }
 
 function resolveConfig(config: CliConfig) {
@@ -161,6 +167,7 @@ function runWalker(config: CliConfig, cache?: ExtractionCache): ProjectAnalysis 
     extractionScope,
     hookSources: config.hookSources,
     keyFields: config.keyFields,
+    aliases: config.viteAliases,
     cache,
   });
 

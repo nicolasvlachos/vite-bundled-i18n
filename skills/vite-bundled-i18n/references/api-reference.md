@@ -46,6 +46,7 @@ Important fields:
 - `extraction.keyFields`: extra object property names to scan for translation keys.
 - `bundling.crossNamespacePacking`: inline cross-namespace route keys into page bundles when dictionaries are not the desired model.
 - `bundling.dynamicKeys`: fully qualified keys that static analysis cannot see.
+- `compiled.enabled`: `false` skips compiled modules in the build and fetches JSON at runtime.
 - `bundling.strictExtraction`: build-time audit for scope registration, missing keys, unused keys, and orphan dynamic keys.
 
 ## Vite Plugin
@@ -61,6 +62,7 @@ i18nPlugin(sharedConfig, {
   emitTypes: true,
   emitReports: true,
   emitCompiled: true,
+  prettyBundles: true, // false: smaller JSON
   dev: {
     emitPublicAssets: false,
     devBar: true,
@@ -89,16 +91,18 @@ createI18n({
   },
   compiled: { enabled: 'auto' },
   requestInit: { credentials: 'same-origin' },
-  publicBase: '/admin/',
+  publicBase: '/admin/__i18n', // only if bundles aren't where the build put them
 });
 ```
+
+With `eviction: 'lru'`, translations that mounted components use are never dropped, even over the limits.
 
 Use `resolveUrl(locale, type, name)` only when the app needs complete control over fetch URLs, such as CDN, reverse proxy, or multi-tenant paths.
 
 ## React
 
 - `I18nProvider` loads dictionaries on mount and provides the instance.
-- `useI18n()` accesses dictionary-only translations.
+- `useI18n()` reads what is already loaded: dictionaries and the scopes of the page around it.
 - `useI18n('scope.name')` loads and reads a route/page bundle.
 - `ready` is true when dictionaries and the requested scope are loaded.
 - `I18nBoundary` and `GateBoundary` are available for loading/error boundaries.
@@ -107,7 +111,7 @@ Use `resolveUrl(locale, type, name)` only when the app needs complete control ov
 ## Vue
 
 - `createI18nPlugin(instance)` installs the app-level provider.
-- `useI18n()` accesses dictionary-only translations.
+- `useI18n()` reads what is already loaded: dictionaries and the scopes of the page around it.
 - `useI18n('scope.name')` loads and reads a route/page bundle.
 - `useGate()` exposes readiness gate state.
 
@@ -118,7 +122,7 @@ import { createTestI18n, I18nTestProvider } from 'vite-bundled-i18n/testing';
 
 const i18n = createTestI18n({
   locale: 'en',
-  resources: {
+  translations: {
     shared: { ok: 'OK' },
   },
 });

@@ -15,6 +15,9 @@ const entries = {
   // Shim for the `vite-bundled-i18n/generated` runtime export. Empty
   // placeholder; the plugin overrides this via a resolve.alias at build time.
   'core/i18n-generated-shim': path.resolve(__dirname, 'src/core/i18n-generated-shim.ts'),
+  // Not exported to consumers. As an entry it gets a file of its own, which
+  // keeps the devtools drawer out of their production bundles.
+  'devtools/index': path.resolve(__dirname, 'src/devtools/index.ts'),
 };
 
 const pkg = JSON.parse(
@@ -25,6 +28,9 @@ export default defineConfig({
   publicDir: false,
   define: {
     __VITE_BUNDLED_I18N_VERSION__: JSON.stringify(pkg.version),
+    // Vite builds replace this with `undefined`. It is the consumer's dev
+    // server that provides it, so it has to survive ours.
+    'import.meta.hot': 'import.meta.hot',
   },
   esbuild: {
     jsx: 'automatic',

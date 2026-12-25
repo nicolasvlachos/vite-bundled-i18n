@@ -22,7 +22,7 @@ Layout.tsx        ──→  Dictionary rules   ──→   __i18n/en/_dict/glob
                        Type generation    ──→   .i18n/i18n-generated.ts        (full autocomplete)
 ```
 
-The Vite plugin parses your import graph, maps every `t()` / `useI18n()` / `i18nKey()` call to the route that reached it, and emits per-route JSON plus optional compiled `Map` modules. The runtime is a thin `t()` that loads the right bundle on demand. React, Vue, and vanilla adapters all share a ~50-line core.
+The Vite plugin parses your import graph, maps every `t()` / `useI18n()` / `i18nKey()` call to the route that reached it, and emits per-route JSON plus optional compiled `Map` modules. The runtime is a thin `t()` that loads the right bundle on demand. React, Vue, and vanilla adapters share one framework-agnostic core, 4.7–6.4 kB after gzip in production.
 
 ## Features
 
@@ -33,44 +33,58 @@ The Vite plugin parses your import graph, maps every `t()` / `useI18n()` / `i18n
 - **Readiness gate** — framework-agnostic `i18n.gate` tracks outstanding `loadScope()` calls; React `<GateBoundary>` / `useGate()` and Vue `useGate()` consume it directly. One primitive, zero consumer counters
 - **`createScopeMapClient()`** — typed runtime client for the emitted scope-map, with in-flight dedup and generation-safe invalidation. Works in any router context
 - **Cross-namespace packing** (opt-in) — inline a route's cross-namespace keys, tree-shaken, into its scope bundle. 1–3 foreign keys don't force a whole dictionary to load globally
-- **Persistent extraction cache** — per-file AST results survive between runs. Warm dev starts in ~250 ms instead of 3–10 s; repeat builds skip the walk when nothing changed
-- **Lean dev bundles** — dev responses are tree-shaken by default (matches prod shape). ~10–20× smaller on large apps; opt-out via `bundling.dev.leanBundles: false`
+- **Persistent extraction cache** — per-file AST results survive between runs, so later dev starts and builds only parse files that changed ([numbers](#performance))
+- **Lean dev bundles** — dev responses contain only keys that pages use, as in production, so a key that would be missing in production is missing in dev too. Opt out via `bundling.dev.leanBundles: false`
+- **Live updates in dev** — edited texts and newly used keys appear in the open page without a reload
 - **`t.dynamic()` + `bundling.dynamicKeys`** — loose-typed escape hatch for runtime-computed keys, paired with a config list so declared dynamic keys actually ship
 - **`vite-bundled-i18n/testing`** — `createTestI18n`, `I18nTestProvider`, `createI18nTestPlugin` — synchronous, network-free, ready-by-default for unit tests
 - **Progressive autocomplete** — generated types let the IDE suggest one key segment at a time
 
 ### Also included
 
-- **Dictionary ownership** — named dictionaries claim keys by `include` / `exclude` / `priority`, pinned in memory
+- **Dictionary ownership** — named dictionaries claim keys by `include` / `exclude` / `priority` and stay in memory
 - **Placeholder validation** — `t('cart.total', { amount })` is type-checked against `{{amount}}` in the JSON
-- **Compiled mode** — optional `Map`-based modules for O(1) lookups without JSON parsing
+- **Compiled mode** — `Map`-based modules for O(1) lookups without JSON parsing, with JSON as the fallback. Also works under a strict Content Security Policy
 - **Multi-framework** — React, Vue, vanilla JS share a single core
-- **SSR** — server rendering with automatic client hydration via `window.__I18N_RESOURCES__`
-- **AST extraction** — `t()`, `useI18n()`, `i18nKey()`, `defineI18nData()`, configurable `keyFields`, `as const` objects, string enums, helper functions that receive `t` as a parameter
-- **Scope registration audit** — `bundling.strictScopeRegistration: 'off' | 'warn' | 'error'` catches routes that extract zero keys at build time
+- **SSR** — server rendering with automatic client hydration, also under a strict Content Security Policy
+- **AST extraction** — `t()`, `tryGet()`, `has()`, `require()`, `useI18n()`, `i18nKey()`, `defineI18nData()`, conditional keys, templates such as `` t(`orders.status.${s}`) ``, configurable `keyFields`, `as const` objects, string enums, helper functions that receive `t` as a parameter
+- **[Strict extraction](#strict-extraction)** — catches missing keys, unused keys and pages without a scope at build time
+- **[ESLint plugin](#eslint-plugin)** — flags code the extractor can't see while you type
 - **Dev toolbar** — scope-aware missing-key panel (filters by current route, resets on locale change and HMR), per-namespace bundle efficiency, live updates on navigation
 
 ## Performance
 
-The library is a performance play end-to-end. Representative numbers for a 50-page admin panel with 3,000 translation keys:
+What a page has to load, for an app with 3,000 translation keys:
 
 | | Traditional i18n | vite-bundled-i18n |
 |---|---|---|
 | Keys per page load | 3,000 (all) | 25–40 (route-extracted) |
-| Scope bundle size (prod) | N/A (monolithic) | ~97% smaller than the source namespace |
-| Scope bundle size (dev) | — | same as prod by default (lean bundles) |
+| Scope bundle size | N/A (monolithic) | ~97% smaller than the source namespace |
 | HTTP requests per route | many (or one huge) | 1 scope bundle + cached dictionaries |
-| Cold dev start | — | ~200 ms |
-| Warm dev start | — | ~250 ms (extraction cache keeps prior AST parses) |
-| Repeat `vite build`, unchanged code | full walk | near-zero parse (cache-hit, stat-only) |
-| HMR key edit → browser refetch | full re-walk | ~30 ms (surgical cache update) |
 | Compiled-mode `t('key')` | JSON parse + path traversal | O(1) `Map.get` |
+
+What the plugin adds to dev starts and builds, for a generated app with 50 pages, 150 components, 3,000 keys and 2 locales:
+
+| | Vite alone | First run | Later runs |
+|---|---|---|---|
+| Dev server start | 0.07 s | 0.28 s | 0.18 s |
+| `vite build` | 0.18 s | 0.77 s | 0.34 s |
+
+Fastest of 14 runs on an Apple M3 Pro. In dev, an edited text is in the bundle a few milliseconds after saving, and a newly used key after about 30 ms. Finding the keys of 200 pages and 600 components takes 1.4 s the first time and 0.2 s after that.
+
+Production runtime after gzip, without your translations:
+
+| `createI18n` | with React | with Vue | `initI18n` (vanilla) |
+|---|---|---|---|
+| 4.7 kB | 6.3 kB | 6.1 kB | 5.1 kB |
 
 The extraction cache persists to `.i18n/cache/` and auto-invalidates on plugin upgrade, config change, or Node major version change. Disable with `cache: false` or `VITE_I18N_NO_CACHE=1`. See [API docs — Extraction cache](./docs/api.md#extraction-cache-cache).
 
-Compiled mode replaces JSON parsing with pre-resolved flat `Map` modules. Faster than JSON at the browser level (no parse on first lookup), smaller gzipped (shared string pool), cacheable by the browser's module loader. Falls back to JSON automatically when compiled modules aren't available.
+Compiled mode replaces JSON parsing with pre-resolved flat `Map` modules. Faster than JSON at the browser level (no parse on first lookup) and cacheable by the browser's module loader. Downloads are about the same size as the JSON bundles after gzip. Falls back to JSON automatically when compiled modules aren't available.
 
-Lean dev bundles tree-shake each scope response to the keys the route actually extracted — same shape as the production build. On a 50-page admin, dev scope responses drop from ~140 kB to ~8 kB. Opt out via `bundling.dev.leanBundles: false` if you want the v0.6.0 full-namespace behavior.
+Lean dev bundles contain only the keys that pages use. On a 50-page admin, dev scope responses dropped from ~140 kB to ~8 kB. Opt out via `bundling.dev.leanBundles: false` to get full namespaces.
+
+If you don't use compiled mode, set `compiled: { enabled: false }` in the shared config. Builds then skip those modules, which makes them faster on large apps.
 
 ## Setup
 
@@ -298,13 +312,13 @@ import { useGate } from 'vite-bundled-i18n/vue'
 const { ready, pendingCount } = useGate()
 ```
 
-**Breaking in v0.6.0:** `loadScope()` now auto-tracks the gate by default. Apps that kept their own readiness counters should remove them. Per-call opt-out:
+`loadScope()` tracks the gate by default, so apps don't need readiness counters of their own. Per-call opt-out:
 
 ```ts
 await i18n.loadScope(locale, scope, { trackReadiness: false })
 ```
 
-The primitive is designed to be authoritative — no feature-flag softening. See [API docs — Readiness gate](./docs/api.md#readiness-gate).
+See [API docs — Readiness gate](./docs/api.md#createreadinessgate--instancegate).
 
 ## Vue
 
@@ -385,7 +399,7 @@ dictionaries: {
 - `include` — key ownership patterns: `shared.*`, `checkout.summary.*`, `shared.ok`
 - `exclude` — carve out sub-namespaces after include
 - `priority` — higher priority claims matching keys first
-- `pinned` — stays in memory, never evicted
+- `pinned` — a label for reports and the devtools. All dictionaries stay in memory unless `cache.runtime.pinDictionaries` is `false`
 - Dictionary bundles include **all** matching keys (the "always available" layer). Scope bundles are the per-page optimization.
 
 ## Key Tree-Shaking
@@ -432,7 +446,7 @@ The build generates reports that show exactly what was extracted, what's missing
 
 ### Edge cases
 
-Keys that the AST extractor **cannot see** (dynamic concatenation, computed keys) won't appear in scope bundles. See the [Getting Started guide](./docs/getting-started.md#9-dynamic-keys-unsafe-patterns) for strategies to handle dynamic keys safely — typically by placing them in a dictionary instead.
+Keys that the AST extractor **cannot see** (a variable from an API, a template that doesn't start with a namespace) won't appear in scope bundles. See the [Getting Started guide](./docs/getting-started.md#9-dynamic-keys-unsafe-patterns) for strategies to handle dynamic keys safely — typically by placing them in a dictionary instead.
 
 ## Production Output
 
@@ -444,7 +458,10 @@ __i18n/compiled/manifest.js            — compiled module manifest
 __i18n/compiled/{locale}/...           — compiled Map modules (optional)
 ```
 
-Compiled mode replaces JSON parsing with `Map` lookups — faster, cacheable by the browser's module loader. Falls back to JSON automatically if compiled modules aren't available.
+- **Caching:** bundle URLs have no content hash. Serve `__i18n/` with revalidation (`Cache-Control: no-cache` with ETags) or a short `max-age`, so that browsers pick up the bundles of a new deploy.
+- **Size:** `prettyBundles: false` in the plugin options writes the JSON without indentation, about 10% smaller after gzip.
+- **Network errors:** failed requests are tried twice more when that can help (connection errors, 408, 429, 502–504).
+- **Content Security Policy:** neither mode needs `'unsafe-eval'`. `script-src` has to allow the origin of `__i18n/` for compiled modules, and `connect-src` for JSON.
 
 ## Server-Side Rendering
 
@@ -453,16 +470,29 @@ import { initServerI18n } from 'vite-bundled-i18n/server'
 
 const { translations, scriptTag } = await initServerI18n(config, 'products.show')
 const html = renderToString(<App translations={translations} />)
-// Inject scriptTag into HTML — client auto-hydrates from window.__I18N_RESOURCES__
+// Inject scriptTag into HTML — the client hydrates from it
 ```
 
 React and Vue adapters detect and consume the hydrated data automatically.
 
 ## Dev Mode
 
-Translation bundles are served via Vite middleware — no files written to disk. Types regenerate on locale file changes. The dev toolbar updates live on navigation.
+Translation bundles are served via Vite middleware — no files written to disk. Types regenerate on locale file changes. When you save a locale file or use a new key, the open page updates without a reload.
 
-**Dev toolbar behavior (v0.4.0+).** Missing-key entries are tagged with the current scope and a monotonic epoch. Navigating between pages automatically filters the "Missing Translations" panel to show only misses from the current route. Changing locale bumps the epoch so prior entries clear. HMR updates reset key-usage state automatically — editing a file doesn't leave stale misses behind.
+**Dev toolbar.** Mount it once. It shows nothing in production, and its code isn't part of production bundles:
+
+```tsx
+import { DevToolbar } from 'vite-bundled-i18n/react'
+
+<I18nProvider instance={i18n}>
+  <App />
+  <DevToolbar />
+</I18nProvider>
+```
+
+Vue and vanilla apps use `mountI18nDevtools()`. See [API docs — Devtools](./docs/api.md#devtools).
+
+Missing-key entries are tagged with the current scope and a monotonic epoch. Navigating between pages automatically filters the "Missing Translations" panel to show only misses from the current route. Changing locale bumps the epoch so prior entries clear. HMR updates reset key-usage state automatically — editing a file doesn't leave stale misses behind.
 
 **Sidecar setups** (Laravel serving assets from public/):
 
@@ -515,18 +545,31 @@ cache: {
 }
 ```
 
-### Build artifacts and the build-stamp
+With `eviction: 'lru'`, the least recently used translations are dropped once a limit is exceeded, and loaded again when they are needed. Translations that mounted `useI18n()` components use are never dropped, even when the page needs more than the limits allow. See [API docs — `cache`](./docs/api.md#cache).
 
-Every successful build writes `.i18n/build-stamp.json` recording the plugin version, config hash, and an analysis fingerprint (route ids → scopes + sorted extracted keys). The next build reads this stamp and warns when:
+## CLI
 
-- the extraction cache exists but no stamp does (a previous build never finished),
-- the plugin version recorded in the stamp differs from the current version,
-- the extraction-relevant config has changed since the stamp was written, or
-- the extraction cache file is materially newer than the stamp (dev-mode edits have advanced the cache without a corresponding production build).
+The same steps as the Vite plugin, without Vite. Useful in CI and for other build tools:
 
-The warning is one line, surfaced through Vite's logger, and never blocks the build. It exists so a stale `.i18n/` is loud rather than silent.
+```bash
+npx vite-bundled-i18n build
+```
 
-### Troubleshooting: "a key is missing from a per-scope bundle"
+| Command | Does |
+|---------|------|
+| `analyze` | Prints a summary of the keys each page uses |
+| `generate` | Writes bundles, `scope-map.json` and types |
+| `compile` | Writes compiled modules |
+| `report` | Writes the reports |
+| `build` | All of the above |
+| `clean` / `rebuild` | Removes `.i18n/` / removes it and builds |
+| `install-skill` | Installs the [agent skill](#agent-skill) |
+
+It reads `i18n.config.json`. The options and the format of that file are in the [API docs](./docs/api.md#cli).
+
+## Troubleshooting
+
+### A key is missing from a scope bundle
 
 After large refactors (mass `t.dynamic` migrations, sweeping renames, hook restructures), the per-file extraction cache and the downstream artifacts in `.i18n/` can drift if a build was interrupted partway through. The reliable recovery move:
 
@@ -542,13 +585,24 @@ npm run build
 npx vite-bundled-i18n rebuild --config i18n.config.json
 ```
 
-If after that the key is _still_ missing, the issue is in the source — not the cache — and the bundle output reflects the truth. File a bug.
+If the key is _still_ missing after that, the extractor can't see it in the source. `missing.json` and the [ESLint plugin](#eslint-plugin) help to find it, and the [guide](./docs/getting-started.md#9-dynamic-keys-unsafe-patterns) lists what the extractor sees. If the key is a plain `t('…')` that a page reaches, please report a bug.
 
 The CLI's `clean` command accepts repeatable `--extra-path` flags for project layouts that emit assets outside `.i18n/` (e.g. `--extra-path public/__i18n --extra-path public/build/__i18n`).
 
-### Codex skill for consumer apps
+### Warnings about the build-stamp
 
-The package also ships a Codex skill with setup guidance, best practices, API notes, and troubleshooting for consumer apps. Install it into the current app with:
+Every successful build writes `.i18n/build-stamp.json` recording the plugin version, config hash, and an analysis fingerprint (route ids → scopes + sorted extracted keys). The next build reads this stamp and warns when:
+
+- the extraction cache exists but no stamp does (a previous build never finished),
+- the plugin version recorded in the stamp differs from the current version,
+- the extraction-relevant config has changed since the stamp was written, or
+- the extraction cache file is materially newer than the stamp (a build was interrupted, or a CLI command such as `analyze` ran since). `vite dev` keeps its own cache file and never triggers this.
+
+The warning is one line, surfaced through Vite's logger, and never blocks the build. It exists so a stale `.i18n/` is loud rather than silent.
+
+## Agent skill
+
+The package ships a skill for coding agents (Codex and others that read `.agents/skills`) with setup guidance, best practices, API notes, and troubleshooting. Install it into the current app with:
 
 ```bash
 npx vite-bundled-i18n install-skill
@@ -581,7 +635,7 @@ The rules:
 | Rule | Catches |
 |------|---------|
 | `no-t-dynamic` | Every `t.dynamic(...)` call — escape hatch should be the exception, not the default |
-| `no-non-literal-t-arg` | `t(variable)`, `t(\`tpl\`)`, `t(cond ? a : b)` — argument must be a string literal |
+| `no-non-literal-t-arg` | `t(variable)`, `t(\`tpl\`)`, `t(cond ? a : b)` — a string literal is the only form that is fully checked and typed, and never ships keys you don't use |
 | `no-renamed-t` | `const { t: translate } = useI18n()` and aliases (autofixes the destructure) |
 | `no-member-access-t` | `props.t(...)`, `this.i18n.t(...)`, any `<expr>.t()` — extractor only sees bare `t` |
 | `t-arg-must-exist-in-types` | `t('typo.in.namespace')` — verifies the literal against your locale JSON files |
@@ -612,18 +666,15 @@ export default [
 
 ```ts
 defineI18nConfig({
+  localesDir: 'locales',
   bundling: {
-    // Shorthand: every check at the same level.
-    strictExtraction: 'warn',
-
-    // OR: object form for per-check control.
+    // Or `strictExtraction: 'warn'` for every check at the same level.
     strictExtraction: {
       mode: 'warn',
       scopeRegistration: 'error',  // page registers no useI18n('<scope>')
       missingKeys: 'error',        // t('foo.bar') references a missing locale key
       unusedKeys: 'off',           // locale key never referenced (noise on bootstrap)
       orphanDynamic: 'warn',       // dynamicKeys entry matches no route or dictionary
-      // reportPath: '.i18n/strict-extraction-report.json' (default)
     },
   },
 })
@@ -633,7 +684,7 @@ Every build writes a structured JSON report at `<generatedOutDir>/strict-extract
 
 The legacy `bundling.strictScopeRegistration` field is honored as a fallback when `strictExtraction` is not set, so existing configs keep working without changes.
 
-> **Build-time only.** `strictExtraction` runs during `vite build` and the CLI's `vite-bundled-i18n build` (and friends). `vite dev` does not run it — to keep dev startup fast and HMR latency low, no on-edit re-audit fires. Pair `strictExtraction` with the ESLint plugin to get most of the same coverage at edit time.
+> **Build-time only.** `strictExtraction` runs during `vite build` and the CLI commands that read the project. `vite dev` does not run it — to keep dev startup fast and HMR latency low, no on-edit re-audit fires. Pair `strictExtraction` with the ESLint plugin to get most of the same coverage at edit time.
 
 ## Testing
 
@@ -690,20 +741,19 @@ app.use(createI18nTestPlugin(i18n))
 - [Getting Started](./docs/getting-started.md)
 - [API Reference](./docs/api.md)
 - [Architecture](./docs/architecture.md)
+- [Changelog](./CHANGELOG.md)
 
 ## Releases
 
-Current release: **v0.7.1** — bugfix release. Dev-mode `loadScope` no longer dedupes by inferred namespace (was unsound under `bundling.dev.leanBundles: true` — the v0.6.1+ default). When two scopes share a namespace and each receives a different tree-shaken slice from the dev plugin, the second scope's load now correctly fetches and deep-merges instead of short-circuiting on namespace presence. Same fix applied to `isScopeLoaded`. Production unaffected (per-scope-id URLs avoid the collision by construction).
+Current release: **v0.9.0**. It has the same API as 0.8.0. What's new:
 
-Built on **v0.7.0** — three loosely-related shipments:
+- **Faster** — the plugin looks at each file once per build, and dev requests share one analysis. On 200 pages, the first translation request in dev went from 1.3 s to 0.14 s.
+- **Smaller** — the devtools drawer is no longer part of production bundles.
+- **Fewer missing texts** — conditional and template keys, lazy imports and Vite aliases are extracted. Compiled mode falls back to JSON, failed requests are retried, and the cache no longer drops translations that are on screen.
+- **Live updates in dev** — edited texts and new keys appear without a reload.
+- **Content Security Policy** — compiled mode and server rendering work under a strict policy.
 
-- **Build-stamp + staleness detection.** Every successful build writes `.i18n/build-stamp.json` recording the cache mtime it observed; the next build compares against that anchor (not against the stamp file's own mtime, so multi-minute builds and dev sessions no longer look stale). Cache schema bumped v1 → v2 (one-time auto-invalidation on upgrade). New CLI commands `clean` and `rebuild` formalize the recovery path; `--extra-path` is constrained to paths inside `rootDir` unless `--allow-outside-root` is set.
-- **ESLint plugin.** `vite-bundled-i18n/eslint` ships 5 rules (`no-t-dynamic`, `no-non-literal-t-arg`, `no-renamed-t`, `no-member-access-t`, `t-arg-must-exist-in-types`) with both `recommended` (warn) and `strict` (error + `t-arg-must-exist-in-types` enabled) presets. Both flat-config (ESLint 9+) and legacy (ESLint 8) shapes. Bracket-access variants (`t['dynamic']`, `props['t']`) are covered alongside dot access.
-- **`bundling.strictExtraction`.** Unified extraction-correctness audit. Subsumes the legacy `strictScopeRegistration` (still honored as a fallback). Adds `missingKeys` / `unusedKeys` / `orphanDynamic` checks. Always writes a structured JSON report at `<generatedOutDir>/strict-extraction-report.json` for CI consumption. Build-time only — pair with the ESLint plugin for edit-time coverage.
-
-Built on v0.6.2's dev/prod parity for scope-bundle filtering, v0.6.1's lean dev bundles, and v0.6.0's framework-agnostic readiness gate.
-
-Version history lives in the [git log](https://github.com/nicolasvlachos/vite-bundled-i18n/commits/main) — each release is a `feat: v{version}` commit with a summary of the changes.
+All changes are in the [changelog](./CHANGELOG.md).
 
 ## License
 

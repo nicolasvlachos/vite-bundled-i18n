@@ -15,7 +15,7 @@ export { getTranslations, createTranslations } from './core/getTranslations';
 export { defineI18nConfig } from './core/config';
 export { defineI18nData, i18nKey } from './core/data';
 export { t, hasKey, scopedT, setGlobalInstance, getGlobalTranslations } from './core/t';
-export { mountI18nDevtools } from './devtools/mountDevtools';
+export { mountI18nDevtools } from './devtools';
 export { initServerI18n } from './server';
 export { createReadinessGate } from './core/services/readiness-gate';
 export { createScopeMapClient } from './core/scope-map-client';

@@ -11,6 +11,20 @@ const baseConfig = {
   },
 } as const;
 
+/** The scripts a page gets from the tag. */
+function scriptsIn(scriptTag: string): HTMLScriptElement[] {
+  const page = document.createElement('div');
+  page.innerHTML = scriptTag;
+  return [...page.querySelectorAll('script')];
+}
+
+const dataIn = (scriptTag: string) => JSON.parse(scriptsIn(scriptTag)[0].textContent) as {
+  locale: string;
+  resources: Record<string, Record<string, unknown>>;
+  scopes: string[];
+  dictionaries: string[];
+};
+
 describe('initServerI18n', () => {
   const originalFetch = globalThis.fetch;
 
@@ -55,16 +69,7 @@ describe('initServerI18n', () => {
 
     const { scriptTag } = await initServerI18n(baseConfig);
 
-    expect(scriptTag).toContain('<script>');
-    expect(scriptTag).toContain('window.__I18N_RESOURCES__=');
-    expect(scriptTag).toContain('</script>');
-
-    // Extract and parse the JSON payload
-    const jsonStr = scriptTag
-      .replace('<script>window.__I18N_RESOURCES__=', '')
-      .replace('</script>', '')
-      .replace(/\\u003c/g, '<');
-    const parsed = JSON.parse(jsonStr);
+    const parsed = dataIn(scriptTag);
     expect(parsed.locale).toBe('en');
     expect(parsed.resources.shared.ok).toBe('OK');
     expect(parsed.dictionaries).toEqual(['global']);
@@ -89,23 +94,51 @@ describe('initServerI18n', () => {
     });
 
     const { scriptTag } = await initServerI18n(baseConfig, 'products.show');
-    const jsonStr = scriptTag
-      .replace('<script>window.__I18N_RESOURCES__=', '')
-      .replace('</script>', '')
-      .replace(/\\u003c/g, '<');
-    const parsed = JSON.parse(jsonStr);
+    const parsed = dataIn(scriptTag);
 
     expect(parsed.scopes).toEqual(['products.show']);
     expect(parsed.dictionaries).toEqual(['global']);
   });
 
-  it('scriptTag escapes angle brackets for XSS safety', async () => {
+  it('serializes keys the scope bundle packs in from other namespaces', async () => {
+    vi.mocked(globalThis.fetch).mockImplementation((url) => Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve(
+        String(url).includes('/_dict/')
+          ? { shared: { ok: 'OK' } }
+          : { products: { show: { title: 'Details' } }, cart: { add: 'Add to cart' } },
+      ),
+    } as Response));
+
+    const { scriptTag } = await initServerI18n(baseConfig, 'products.show');
+
+    expect(dataIn(scriptTag).resources.cart).toEqual({ add: 'Add to cart' });
+  });
+
+  // Browsers don't run a script of this type, so a Content Security Policy
+  // that forbids inline scripts has nothing to block.
+  it('scriptTag has data in it and no code', async () => {
     vi.mocked(globalThis.fetch).mockResolvedValue({
       ok: true,
-      json: () => Promise.resolve({ shared: { xss: '</script><script>alert(1)</script>' } }),
+      json: () => Promise.resolve({ shared: { ok: 'OK' } }),
     } as Response);
 
     const { scriptTag } = await initServerI18n(baseConfig);
+
+    expect(scriptsIn(scriptTag).map((script) => script.type)).toEqual(['application/json']);
+  });
+
+  it('scriptTag escapes angle brackets for XSS safety', async () => {
+    const xss = '</script><script>alert(1)</script><!--<script>';
+    vi.mocked(globalThis.fetch).mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ shared: { xss } }),
+    } as Response);
+
+    const { scriptTag } = await initServerI18n(baseConfig);
+
+    expect(dataIn(scriptTag).resources.shared.xss).toBe(xss);
+    expect(scriptsIn(scriptTag)).toHaveLength(1);
 
     expect(scriptTag).not.toContain('</script><script>');
     expect(scriptTag).toContain('\\u003c');

@@ -21,7 +21,7 @@ If the key is still missing, inspect source patterns:
 
 - Is the page matched by `pages`?
 - Does the page call `useI18n('scope.name')` with a literal scope?
-- Is the key passed to `t()` as a literal string?
+- Is the key passed to `t()` as a literal string, or as a template that starts with the namespace?
 - Is the key in the default locale namespace file?
 - Is the namespace page-owned, dictionary-owned, or packed through `crossNamespacePacking`?
 - Is a wrapper hook listed in `extraction.hookSources`?
@@ -68,6 +68,7 @@ Check for extraction blind spots that dev fallback may hide:
 - non-literal keys
 - page glob misses
 - wrapper hooks missing from `extraction.hookSources`
+- components imported through a custom resolver plugin; aliases in the Vite config and `tsconfig` `paths` are followed
 
 Enable ESLint recommended rules and strict extraction warnings, then rebuild.
 
@@ -79,6 +80,14 @@ Check dev-specific output and URL behavior:
 - Sidecar setups that need physical files should use `dev.emitPublicAssets: true`.
 - If the app is served under a subdirectory, confirm Vite `base`, runtime `publicBase`, or `resolveUrl` matches the deployed URL shape.
 - If credentials or headers are needed for translation fetches, set `requestInit`.
+
+## Old Translations After a Deploy
+
+Bundle URLs have no content hash. Serve `__i18n/` with revalidation (`Cache-Control: no-cache` with ETags) or a short `max-age`.
+
+## Blocked by a Content Security Policy
+
+Neither mode needs `'unsafe-eval'` or inline scripts. Allow the origin that serves `__i18n/` in `script-src` (compiled modules) and in `connect-src` (JSON).
 
 ## Generated Types Are Missing
 

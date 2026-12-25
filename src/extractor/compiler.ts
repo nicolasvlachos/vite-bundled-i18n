@@ -42,11 +42,19 @@ export interface CompilerOptions {
   localeStore?: LocaleStore;
 }
 
-/**
- * Escapes backslashes and single quotes for use in JS string literals.
- */
+/** Characters that end or change a single-quoted JS string, with their escapes. */
+const ESCAPES: Record<string, string> = {
+  '\\': '\\\\',
+  "'": "\\'",
+  '\n': '\\n',
+  '\r': '\\r',
+  '\u2028': '\\u2028',
+  '\u2029': '\\u2029',
+};
+
+/** Escapes a value for use inside a single-quoted JS string literal. */
 function escapeValue(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  return value.replace(/[\\'\n\r\u2028\u2029]/g, (char) => ESCAPES[char]);
 }
 
 /**
@@ -243,7 +251,13 @@ export function compileAll(
   const ownership = resolveDictionaryOwnership(defaultFullMap.keys(), dictionaries);
 
   // For each scope + locale: collect used keys, filter, resolve fallbacks, write
-  const scopePlans = buildScopePlans(analysis, defaultFullMap.keys(), { crossNamespacePacking });
+  // Keys any locale has: a template key must also find the ones the default
+  // locale is missing.
+  const localeKeys = new Set(defaultFullMap.keys());
+  for (const locale of locales) {
+    for (const key of store.fullMap(locale).keys()) localeKeys.add(key);
+  }
+  const scopePlans = buildScopePlans(analysis, localeKeys, { crossNamespacePacking });
   for (const plan of scopePlans) {
     const usedKeys = new Set(
       [...plan.keys].filter((key) => !ownership.keyOwner.has(key)),

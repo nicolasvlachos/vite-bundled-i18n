@@ -283,7 +283,10 @@ export interface DictionaryConfig {
 export interface RuntimeCacheConfig {
   /** Cache strategy. */
   strategy?: 'memory' | 'none';
-  /** Namespace-level eviction behavior. */
+  /**
+   * Namespace-level eviction behavior. With `'lru'`, what mounted `useI18n()`
+   * components use is kept, even if that exceeds the limits below.
+   */
   eviction?: 'none' | 'lru';
   /** Maximum number of locales to keep in memory. */
   maxLocales?: number;
@@ -509,7 +512,7 @@ export interface I18nInstance {
   /** Unloads a single namespace from the runtime store. */
   unloadNamespace: (locale: string, namespace: string) => void;
 
-  /** Applies cache eviction rules immediately. */
+  /** Applies cache eviction rules immediately. Keeps what mounted components use. */
   evictUnused: () => void;
 
   /**

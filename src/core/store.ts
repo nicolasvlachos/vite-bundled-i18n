@@ -31,11 +31,9 @@ function mergeTranslations(
 
   for (const [key, value] of Object.entries(incoming)) {
     const current = merged[key];
-    if (current !== undefined && isNestedObject(current) && isNestedObject(value)) {
-      merged[key] = mergeTranslations(current, value);
-      continue;
-    }
-    merged[key] = value;
+    merged[key] = isNestedObject(current) && isNestedObject(value)
+      ? mergeTranslations(current, value)
+      : value;
   }
 
   return merged;
@@ -89,9 +87,7 @@ export interface ResourceStore {
 export function createStore(): ResourceStore {
   const data = new Map<string, Map<string, StoreEntry>>();
 
-  const now = () => Date.now();
-  const approxSizeOf = (resources: NestedTranslations) =>
-    JSON.stringify(resources).length;
+  const getEntries = () => [...data.values()].flatMap((localeMap) => [...localeMap.values()]);
 
   return {
     addResources(locale, namespace, resources, options) {
@@ -110,16 +106,16 @@ export function createStore(): ResourceStore {
         namespace,
         data: merged,
         source: options?.source ?? existing?.source ?? 'manual',
-        pinned: (options?.pinned ?? false) || existing?.pinned === true,
-        lastAccessedAt: now(),
-        approxSize: approxSizeOf(merged),
+        pinned: !!(options?.pinned || existing?.pinned),
+        lastAccessedAt: Date.now(),
+        approxSize: JSON.stringify(merged).length,
       });
     },
 
     getResource(locale, namespace) {
       const entry = data.get(locale)?.get(namespace);
       if (!entry) return undefined;
-      entry.lastAccessedAt = now();
+      entry.lastAccessedAt = Date.now();
       return entry.data;
     },
 
@@ -140,12 +136,10 @@ export function createStore(): ResourceStore {
       data.delete(locale);
     },
 
-    getEntries() {
-      return [...data.values()].flatMap((localeMap) => [...localeMap.values()]);
-    },
+    getEntries,
 
     getStats() {
-      const entries = [...data.values()].flatMap((localeMap) => [...localeMap.values()]);
+      const entries = getEntries();
       return {
         totalLocales: data.size,
         totalNamespaces: entries.length,

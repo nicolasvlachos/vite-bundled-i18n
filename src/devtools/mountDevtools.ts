@@ -15,7 +15,7 @@ import type {
   KeyUsageEntry,
   NestedTranslations,
 } from '../core/types';
-import { isDevRuntime } from '../core/runtime-env';
+import { isDevBarEnabled } from '../core/runtime-env';
 import { ensureStyle } from './styles';
 import { escapeHtml } from './dom-helpers';
 import { renderFootprintPanel } from './panels/footprint';
@@ -82,13 +82,6 @@ const mountedDevtools = new WeakMap<I18nInstance, InternalHandle>();
 /* ------------------------------------------------------------------ */
 /*  Environment guards                                                 */
 /* ------------------------------------------------------------------ */
-
-function isDevBarEnabled(): boolean {
-  if (typeof __VITE_I18N_DEVBAR__ !== 'undefined') {
-    return __VITE_I18N_DEVBAR__;
-  }
-  return isDevRuntime();
-}
 
 function isDevMode(): boolean {
   if (typeof window === 'undefined' || typeof document === 'undefined') return false;

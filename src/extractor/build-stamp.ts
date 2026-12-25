@@ -149,7 +149,8 @@ export function writeBuildStamp(dir: string, stamp: BuildStamp): void {
  *   a clean rebuild (cache itself will invalidate, but the user should
  *   know the prior bundle isn't trustworthy).
  * - extraction cache mtime > build stamp mtime by more than `gracePeriodMs`
- *   → cache has been advanced (likely by dev mode) without a full build,
+ *   → cache has been advanced (an interrupted build, or a CLI command such
+ *   as `analyze`; dev mode has a cache file of its own) without a full build,
  *   so any consumer reading prod bundle output is reading stale data.
  *
  * Returns `null` if everything looks fresh.
@@ -229,7 +230,7 @@ export function detectStaleness(options: StalenessCheckOptions): StalenessReport
         reason: 'cache-newer-than-stamp',
         message:
           `vite-bundled-i18n: extraction cache has advanced ${formatDuration(drift)} since the last successful production build${summary}. ` +
-          `If you've only been running \`vite dev\`, this is expected — the next \`vite build\` will reconcile. ` +
+          `A build was interrupted, or a command such as \`vite-bundled-i18n analyze\` ran since; the next \`vite build\` will reconcile. ` +
           `If you're seeing stale prod bundles, run: npx vite-bundled-i18n clean && <your-build-cmd>.`,
       };
     }

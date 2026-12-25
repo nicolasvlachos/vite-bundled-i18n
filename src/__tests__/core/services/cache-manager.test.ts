@@ -341,6 +341,22 @@ describe('createCacheManager', () => {
       expect(evictCm.getResource('bg', 'shared')).toBeUndefined();
     });
 
+    it('counts marking a scope as loaded as using its namespace', () => {
+      let now = 0;
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => ++now);
+      const evictCm = createCacheManager({
+        cache: { runtime: { eviction: 'lru', maxNamespaces: 1 } },
+      });
+
+      evictCm.addResources('en', 'cart', { x: '1' });
+      evictCm.addResources('en', 'products', { y: '2' });
+      evictCm.markScopeLoaded('en', 'cart');
+      evictCm.evictUnused('en');
+      clock.mockRestore();
+
+      expect(evictCm.getLoadedNamespaces('en')).toEqual(['cart']);
+    });
+
     it('clears scope markers when namespace is evicted', () => {
       const evictCm = createCacheManager({
         cache: { runtime: { eviction: 'lru', maxNamespaces: 1 } },

@@ -10,7 +10,7 @@ export { defineI18nConfig } from './core/config';
 export { defineI18nData, i18nKey } from './core/data';
 export { t, hasKey, scopedT, setGlobalInstance } from './core/t';
 export { getTranslations } from './core/getTranslations';
-export { mountI18nDevtools } from './devtools/mountDevtools';
+export { mountI18nDevtools } from './devtools';
 export { initServerI18n } from './server';
 
 // Compiled runtime
@@ -47,8 +47,8 @@ export type {
 
 import { createI18n } from './core/createI18n';
 import { setGlobalInstance } from './core/t';
-import { mountI18nDevtools } from './devtools/mountDevtools';
-import { applyServerResources } from './server';
+import { isDevRuntime } from './core/runtime-env';
+import { hydrate } from './core/server-data';
 import type { I18nConfig, I18nInstance, NestedTranslations } from './core/types';
 
 export interface InitI18nOptions {
@@ -91,13 +91,12 @@ export async function initI18n(
     setGlobalInstance(instance);
   }
   if (options?.serverResources) {
-    applyServerResources(instance, options.serverResources, config.locale);
-    for (const scope of options.serverScopes ?? []) {
-      instance.markScopeLoaded(config.locale, scope);
-    }
-    for (const dictionary of options.serverDictionaries ?? []) {
-      instance.markDictionaryLoaded(config.locale, dictionary);
-    }
+    hydrate(instance, {
+      locale: config.locale,
+      resources: options.serverResources,
+      scopes: options.serverScopes,
+      dictionaries: options.serverDictionaries,
+    });
   } else {
     await instance.loadAllDictionaries(config.locale);
   }
@@ -105,7 +104,10 @@ export async function initI18n(
     await instance.loadScope(config.locale, options.scope);
     instance.setActiveScope(options.scope);
   }
-  if (options?.devtools) {
+  // Written out here, not behind a helper: production builds replace the flag
+  // with `false` and leave the drawer out.
+  if ((typeof __VITE_I18N_DEVBAR__ !== 'undefined' ? __VITE_I18N_DEVBAR__ : isDevRuntime()) && options?.devtools) {
+    const { mountI18nDevtools } = await import('./devtools/mountDevtools');
     mountI18nDevtools(instance, {
       getCurrentScope: () => options.scope,
     });

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import ts from 'typescript';
-import { getStringValue, getStaticPrefix, collectImports } from '../../extractor/ast-utils';
+import { getStringValue, getStaticPrefix, collectImports, collectDynamicImports } from '../../extractor/ast-utils';
 
 function parse(source: string) {
   return ts.createSourceFile('test.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -107,5 +107,20 @@ describe('collectImports', () => {
   it('returns empty for no imports', () => {
     const sf = parse('const x = 1;');
     expect(collectImports(sf)).toEqual([]);
+  });
+});
+
+describe('collectDynamicImports', () => {
+  it('collects literal import() specifiers at any depth', () => {
+    const sf = parse(`
+      const Modal = lazy(() => import('./Modal'));
+      async function load() { if (x) return import(\`../Drawer\`); }
+    `);
+    expect(collectDynamicImports(sf)).toEqual(['./Modal', '../Drawer']);
+  });
+
+  it('ignores computed specifiers and import types', () => {
+    const sf = parse("const a = import(name);\ntype T = typeof import('./types');\nconst u = import.meta.url;");
+    expect(collectDynamicImports(sf)).toEqual([]);
   });
 });

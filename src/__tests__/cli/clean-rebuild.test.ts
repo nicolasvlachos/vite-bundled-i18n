@@ -25,7 +25,7 @@ function write(rel: string, content: string): string {
 
 describe('cli: clean', () => {
   it('removes the default outDir (.i18n/) including all generated artifacts', () => {
-    write('.i18n/cache/extraction-v2.json', '{}');
+    write('.i18n/cache/extraction-v3.json', '{}');
     write('.i18n/manifest.json', '{}');
     write('.i18n/i18n-generated.ts', '');
     write('.i18n/build-stamp.json', '{}');
@@ -37,7 +37,7 @@ describe('cli: clean', () => {
   });
 
   it('respects a custom outDir', () => {
-    write('custom-out/extraction-v2.json', '{}');
+    write('custom-out/extraction-v3.json', '{}');
     const result = clean({ rootDir: tmpDir, outDir: 'custom-out', quiet: true });
     expect(result.removed).toContain(path.join(tmpDir, 'custom-out'));
     expect(fs.existsSync(path.join(tmpDir, 'custom-out'))).toBe(false);
@@ -171,7 +171,7 @@ describe('cli: rebuild', () => {
 
 describe('cli: inspectStaleness', () => {
   it('returns cache-without-stamp when extraction cache exists but no stamp', () => {
-    write('.i18n/cache/extraction-v2.json', '{}');
+    write('.i18n/cache/extraction-v3.json', '{}');
     const config: CliConfig = {
       pages: ['src/pages/**/*.tsx'],
       localesDir: 'locales',

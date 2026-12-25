@@ -138,7 +138,7 @@ describe('build-stamp read/write round-trip', () => {
 });
 
 describe('detectStaleness', () => {
-  const cacheFile = () => path.join(tmpDir, 'cache', 'extraction-v2.json');
+  const cacheFile = () => path.join(tmpDir, 'cache', 'extraction-v3.json');
 
   /**
    * Write cache + stamp in the order a real build would: cache first

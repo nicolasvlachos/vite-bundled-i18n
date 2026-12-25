@@ -1,9 +1,7 @@
 import { useContext, useEffect } from 'react';
 import { I18nContext } from './context';
-import {
-  mountI18nDevtools,
-  type I18nDevtoolsOptions,
-} from '../devtools/mountDevtools';
+import { isDevRuntime } from '../core/runtime-env';
+import type { I18nDevtoolsHandle, I18nDevtoolsOptions } from '../devtools/mountDevtools';
 
 export type DevToolbarProps = I18nDevtoolsOptions;
 
@@ -12,7 +10,8 @@ export type DevToolbarProps = I18nDevtoolsOptions;
  *
  * Mounts nothing in production and returns `null`. The actual UI is rendered
  * by the vanilla DOM devtools layer so it can be shared across React, Vue,
- * and vanilla JS apps.
+ * and vanilla JS apps. That layer is loaded on demand, so production bundles
+ * don't pay for it.
  */
 export function DevToolbar({
   mountTarget,
@@ -23,16 +22,26 @@ export function DevToolbar({
   const instance = ctx?.instance;
 
   useEffect(() => {
+    // Written out here, not behind a helper: production builds replace the flag
+    // with `false` and leave the drawer out.
+    if (!(typeof __VITE_I18N_DEVBAR__ !== 'undefined' ? __VITE_I18N_DEVBAR__ : isDevRuntime())) return;
     if (!instance) return;
 
-    const handle = mountI18nDevtools(instance, {
-      mountTarget,
-      getCurrentPath,
-      getCurrentScope,
+    let handle: I18nDevtoolsHandle | undefined;
+    let unmounted = false;
+
+    void import('../devtools/mountDevtools').then(({ mountI18nDevtools }) => {
+      if (unmounted) return;
+      handle = mountI18nDevtools(instance, {
+        mountTarget,
+        getCurrentPath,
+        getCurrentScope,
+      });
     });
 
     return () => {
-      handle.destroy();
+      unmounted = true;
+      handle?.destroy();
     };
   }, [
     getCurrentPath,

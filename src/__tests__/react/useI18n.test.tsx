@@ -440,3 +440,122 @@ describe('useI18n', () => {
     });
   });
 });
+
+describe('useI18n with a cache limit below what the page uses', () => {
+  const texts: Record<string, Record<string, string>> = {
+    cart: { title: 'The cart' },
+    products: { title: 'The products' },
+    shared: { title: 'Shared' },
+  };
+  let requests: string[];
+
+  beforeEach(() => {
+    requests = [];
+    globalThis.fetch = vi.fn(async (url) => {
+      const name = String(url).replace(/^.*\//, '').replace('.json', '');
+      requests.push(name);
+      // Enough to show a loop, and an end to it so a failure stays a failure.
+      if (requests.length > 20) return new Promise<Response>(() => {});
+      // One after the other, so each is on screen before the next arrives.
+      await wait({ global: 1, cart: 4 }[name] ?? 12);
+      const namespace = name === 'global' ? 'shared' : name;
+      return jsonResponse({ [namespace]: texts[namespace] });
+    });
+  });
+
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function create(config: Partial<Parameters<typeof createI18n>[0]> = {}) {
+    return createI18n({
+      locale: 'en',
+      defaultLocale: 'en',
+      supportedLocales: ['en'],
+      localesDir: '/locales',
+      cache: { runtime: { eviction: 'lru', maxNamespaces: 1 } },
+      ...config,
+    });
+  }
+
+  async function show(i18n: I18nInstance, children: React.ReactNode) {
+    const page = render(<I18nProvider instance={i18n}>{children}</I18nProvider>);
+    for (let i = 0; i < 8; i++) await act(() => wait(20));
+    return page;
+  }
+
+  function Page({ scope, reads = [scope] }: { scope?: string; reads?: (string | undefined)[] }) {
+    const { t, ready } = useI18n(scope);
+    return <p>{ready ? reads.map((name) => t(`${name}.title`)).join(' + ') : 'loading'}</p>;
+  }
+
+  it('requests each bundle once', async () => {
+    const { container } = await show(create(), <><Page scope="cart" /><Page scope="products" /></>);
+
+    expect(container.textContent).toBe('The cartThe products');
+    expect(requests).toEqual(['cart', 'products']);
+  });
+
+  it('requests each bundle once when components read each other\'s texts', async () => {
+    const both = ['cart', 'products'];
+    const { container } = await show(create(), (
+      <><Page scope="cart" reads={both} /><Page scope="products" reads={both} /></>
+    ));
+
+    expect(container.textContent).toBe('The cart + The productsThe cart + The products');
+    expect(requests).toEqual(['cart', 'products']);
+  });
+
+  it('requests each bundle once when dictionaries are not pinned', async () => {
+    const i18n = create({
+      dictionaries: { global: { keys: ['shared'] } },
+      cache: { runtime: { eviction: 'lru', maxNamespaces: 1, pinDictionaries: false } },
+    });
+    const { container } = await show(i18n, <><Page scope="cart" /><Page scope="products" /></>);
+
+    expect(container.textContent).toBe('The cartThe products');
+    expect(requests).toEqual(['global', 'cart', 'products']);
+  });
+
+  it('gets past dictionaries that are larger than the limit', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      requests.push('global');
+      return jsonResponse({ shared: texts.shared, cart: texts.cart });
+    });
+    const i18n = create({
+      dictionaries: { global: { keys: ['shared', 'cart'] } },
+      cache: { runtime: { eviction: 'lru', maxNamespaces: 1, pinDictionaries: false } },
+    });
+    const { container } = await show(i18n, <Page reads={['shared', 'cart']} />);
+
+    expect(container.textContent).toBe('Shared + The cart');
+    expect(requests).toEqual(['global']);
+  });
+
+  it('keeps a text that a component without a scope shows', async () => {
+    const i18n = create();
+    i18n.addResources('en', 'shared', texts.shared);
+    const { container } = await show(i18n, <><Page reads={['shared']} /><Page scope="cart" /></>);
+
+    expect(container.textContent).toBe('SharedThe cart');
+    expect(i18n.getLoadedNamespaces('en')).toEqual(['shared', 'cart']);
+  });
+
+  it('keeps the texts of a component that is about to render again', async () => {
+    const i18n = create();
+    i18n.addResources('en', 'cart', texts.cart);
+    const { container } = await show(i18n, <Page reads={['cart', 'products']} />);
+
+    await act(async () => i18n.addResources('en', 'products', texts.products));
+
+    expect(container.textContent).toBe('The cart + The products');
+  });
+
+  it('goes back to the limit once the component is gone', async () => {
+    const i18n = create();
+    const page = await show(i18n, <><Page scope="cart" /><Page scope="products" /></>);
+    page.unmount();
+
+    i18n.evictUnused();
+
+    expect(i18n.getLoadedNamespaces('en')).toHaveLength(1);
+  });
+});

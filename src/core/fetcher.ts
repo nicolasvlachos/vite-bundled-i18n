@@ -13,8 +13,7 @@ export function buildLoadPath(
   locale: string,
   namespace: string,
 ): string {
-  const base = localesDir.endsWith('/') ? localesDir.slice(0, -1) : localesDir;
-  return `${base}/${locale}/${namespace}.json`;
+  return `${localesDir.replace(/\/$/, '')}/${locale}/${namespace}.json`;
 }
 
 /**
@@ -26,8 +25,7 @@ export function buildLoadPath(
  * @returns The full path to the bundle JSON file (e.g. `'/__i18n/en/_dict/global.json'`).
  */
 export function buildBundlePath(base: string, locale: string, bundleName: string): string {
-  const normalized = base.endsWith('/') ? base : base + '/';
-  return normalized + locale + '/' + bundleName + '.json';
+  return buildLoadPath(base, locale, bundleName);
 }
 
 /**
@@ -70,6 +68,44 @@ export async function fetchBundle(
   return fetchBundleFromUrl(url, requestInit);
 }
 
+/** Waits between attempts. The length is the number of retries. */
+const RETRY_DELAYS_MS = [250, 1000];
+
+/** Statuses that usually clear up on their own: timeouts, rate limits, gateways. */
+const TRANSIENT_STATUSES = [408, 429, 502, 503, 504];
+
+/**
+ * `fetch()` reports a dropped connection as a `TypeError`. Aborts and bad URLs
+ * would fail the same way again, so they are not worth another attempt.
+ */
+function isTransientNetworkError(error: unknown): boolean {
+  return error instanceof TypeError
+    && (error as { cause?: { code?: string } }).cause?.code !== 'ERR_INVALID_URL';
+}
+
+/**
+ * Calls `fetch()`, retrying transient failures a couple of times so a network
+ * blip doesn't leave a page without translations.
+ */
+async function fetchWithRetry(
+  url: string,
+  requestInit: RequestInit | undefined,
+): Promise<Response> {
+  const attempt = () => (requestInit ? fetch(url, requestInit) : fetch(url));
+
+  for (const delay of RETRY_DELAYS_MS) {
+    try {
+      const response = await attempt();
+      if (!TRANSIENT_STATUSES.includes(response?.status)) return response;
+    } catch (error) {
+      if (!isTransientNetworkError(error)) throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+
+  return attempt();
+}
+
 /**
  * Fetches a JSON response from a URL with optional request options.
  *
@@ -78,14 +114,12 @@ export async function fetchBundle(
  * @param label - Human-readable label used in error messages.
  * @returns The parsed JSON response.
  */
-async function fetchJson<T>(
+export async function fetchJson<T>(
   url: string,
   requestInit: RequestInit | undefined,
   label: string,
 ): Promise<T> {
-  const response = requestInit
-    ? await fetch(url, requestInit)
-    : await fetch(url);
+  const response = await fetchWithRetry(url, requestInit);
 
   if (!response.ok) {
     throw new Error(

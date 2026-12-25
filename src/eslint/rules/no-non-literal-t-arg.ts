@@ -4,18 +4,18 @@ import type { CallExpression, Node } from 'estree';
 /**
  * Forbid `t(<arg>)` where the first argument isn't a `StringLiteral`.
  *
- * The extractor parses `t(<literal>, ...)` patterns by AST shape — only
- * literal first arguments contribute to scope bundles. Anything else
- * (ternary, template literal, identifier, member access, call expression)
- * is silently invisible, and at runtime the consumer sees raw key strings
- * instead of translations.
+ * A literal is the only argument the extractor can check completely. It
+ * follows ternaries and ships every key a template literal can match, but it
+ * can't tell a typo from a key, and one unknown part widens the bundle.
+ * Values it can't trace (parameters, call results) don't ship at all, and
+ * the consumer sees raw key strings instead of translations.
  *
  * Three subcases get distinct messages so the developer knows the
  * remediation for each shape:
  *
  *   - **Ternary** — `t(cond ? 'a' : 'b')` → autofix to
  *     `cond ? t('a') : t('b')`. Both branches become first-class literal
- *     calls the extractor sees. Extra arguments (params/fallback) are
+ *     calls that the other rules can check too. Extra arguments (params/fallback) are
  *     forwarded to both expanded calls.
  *   - **Template literal** — `` t(`x.${var}`) `` → no autofix. The
  *     remediation is a switch helper (or `bundling.dynamicKeys` if the
@@ -28,18 +28,18 @@ const rule: Rule.RuleModule = {
   meta: {
     type: 'problem',
     docs: {
-      description: 'Forbid `t(<non-literal>)`; the extractor only sees literal first arguments.',
+      description: 'Forbid `t(<non-literal>)`; only literal first arguments can be checked and tree-shaken exactly.',
       recommended: true,
     },
     schema: [],
     fixable: 'code',
     messages: {
       ternaryArg:
-        'Ternary inside `t()` hides both branches from the extractor. Hoist the ternary outside: `cond ? t(\'a\') : t(\'b\')`. Autofix available.',
+        'Ternary inside `t()` keeps its keys from being checked. Hoist the ternary outside: `cond ? t(\'a\') : t(\'b\')`. Autofix available.',
       templateLiteralArg:
-        'Template literal inside `t()` is invisible to the extractor. Replace with a switch helper that returns `t(\'literal-key\')` per case, or declare the keys via `bundling.dynamicKeys`.',
+        'Template literal inside `t()` ships every key it could match, and typos go unnoticed. Replace with a switch helper that returns `t(\'literal-key\')` per case, or declare the keys via `bundling.dynamicKeys`.',
       computedArg:
-        'Computed argument inside `t()` is invisible to the extractor. Replace with a switch helper that returns `t(\'literal-key\')` per case.',
+        'Computed argument inside `t()` may be invisible to the extractor. Replace with a switch helper that returns `t(\'literal-key\')` per case.',
     },
   },
 

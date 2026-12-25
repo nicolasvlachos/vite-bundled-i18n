@@ -1,6 +1,7 @@
-import { useContext, useEffect, useState, useMemo } from 'react';
+import { useContext, useEffect, useMemo, useSyncExternalStore } from 'react';
 import { I18nContext } from './context';
-import { createTranslations } from '../core/getTranslations';
+import { isDevRuntime } from '../core/runtime-env';
+import { createTranslationSubscription } from '../core/translation-subscription';
 import type { UseI18nResult, ValidScope } from '../core/types';
 
 /**
@@ -15,6 +16,9 @@ import type { UseI18nResult, ValidScope } from '../core/types';
  * namespaces that page needs). Use this in route/page components.
  *
  * Keys are always fully qualified (e.g., `'products.show.title'`), regardless of scope.
+ *
+ * The component re-renders when the locale, `ready`, or a translation it looked
+ * up changes. Loading a bundle it doesn't use leaves it alone.
  *
  * @param scope - Optional bundle identifier (e.g., `'products.show'`).
  *   Triggers loading of the scope bundle via `/__i18n/{locale}/{scope}.json`.
@@ -44,40 +48,32 @@ export function useI18n(scope?: ValidScope): UseI18nResult {
     );
   }
 
-  const { instance, version, dictsReady } = ctx;
-  const locale = instance.getLocale();
-  const scopeReady = !scope || instance.isScopeLoaded(locale, scope);
-  const [, setScopeVersion] = useState(0);
+  const { instance, dictsReady } = ctx;
+  const subscription = useMemo(
+    () => createTranslationSubscription(instance, scope),
+    [instance, scope],
+  );
+  const { locale, scopeReady, translations } = useSyncExternalStore(
+    subscription.subscribe,
+    subscription.getSnapshot,
+    subscription.getSnapshot,
+  );
+
+  /** The scope, while it still has to be loaded. */
+  const pendingScope = scopeReady ? undefined : scope;
 
   // Load scope bundle if needed — one HTTP request per scope
   useEffect(() => {
-    if (!scope || scopeReady) return;
-
-    let cancelled = false;
-    const requestLocale = locale;
-
-    instance.loadScope(requestLocale, scope)
-      .then(() => {
-        if (!cancelled && instance.getLocale() === requestLocale) {
-          setScopeVersion((v) => v + 1);
-        }
-      })
-      .catch(() => {
-        if (!cancelled && instance.getLocale() === requestLocale) {
-          setScopeVersion((v) => v + 1);
-        }
-      });
-
-    return () => { cancelled = true; };
-  }, [scope, scopeReady, locale, instance]);
+    // Success reaches this component through the subscription. The loader has
+    // already reported a failure, and `ready` stays false.
+    if (pendingScope) instance.loadScope(locale, pendingScope).catch(() => {});
+  }, [pendingScope, locale, instance]);
 
   // Suppress missing-key warnings for this scope while it's loading.
   // addLoadingScope is idempotent (Set.add) and safe to call during render —
   // this ensures t() calls in useMemo during the same render cycle are covered.
   // The cleanup runs in an effect since effects fire after paint.
-  if (scope && !scopeReady) {
-    instance.addLoadingScope(scope);
-  }
+  if (pendingScope) instance.addLoadingScope(pendingScope);
 
   // Tag every recordUsage call from this render with the page's scope so
   // the devtools panel can filter misses from previous routes. Runs on
@@ -85,25 +81,14 @@ export function useI18n(scope?: ValidScope): UseI18nResult {
   instance.setActiveScope(scope);
 
   useEffect(() => {
-    if (!scope || scopeReady) {
-      // Scope loaded or no scope — remove from loading set
-      if (scope) instance.removeLoadingScope(scope);
-      return;
-    }
-    return () => { instance.removeLoadingScope(scope); };
-  }, [scope, scopeReady, instance]);
+    // Written out here, not behind a helper: production builds replace the
+    // flag with `false`, and nothing is tracked there.
+    if (!(typeof __VITE_I18N_DEV__ !== 'undefined' ? __VITE_I18N_DEV__ : isDevRuntime())) return;
+    if (pendingScope) return () => { instance.removeLoadingScope(pendingScope); };
+    if (scope) instance.removeLoadingScope(scope);
+  }, [scope, pendingScope, instance]);
 
   const ready = dictsReady && scopeReady;
-
-  // Re-create the translator object whenever locale or loaded resources change.
-  const translations = useMemo(
-    () => createTranslations(instance, locale),
-    // version is not read directly here, but it must participate so the
-    // translator object is recreated after dictionary loads and scope-ready
-    // transitions, including cache hits on remount.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [instance, locale, version, scopeReady],
-  );
 
   return {
     t: translations.t,

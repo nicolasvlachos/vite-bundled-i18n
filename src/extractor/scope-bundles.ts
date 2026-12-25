@@ -1,5 +1,5 @@
 import type { ProjectAnalysis } from './walker-types';
-import type { ExtractedKey } from './types';
+import { createDynamicKeyMatcher, groupByNamespace, keyNamespace } from './template-keys';
 
 export interface ScopeBundlePlan {
   scope: string;
@@ -30,13 +30,6 @@ export function inferScopeNamespace(scope: string): string {
   return scope.includes('.') ? scope.slice(0, scope.indexOf('.')) : scope;
 }
 
-function keyNamespace(key: ExtractedKey): string | undefined {
-  const source = key.dynamic && key.staticPrefix ? key.staticPrefix : key.key;
-  if (!source) return undefined;
-  const dotIndex = source.indexOf('.');
-  return dotIndex === -1 ? undefined : source.slice(0, dotIndex);
-}
-
 function getOrCreate<K, V>(map: Map<K, Set<V>>, key: K): Set<V> {
   let set = map.get(key);
   if (!set) {
@@ -46,6 +39,12 @@ function getOrCreate<K, V>(map: Map<K, Set<V>>, key: K): Set<V> {
   return set;
 }
 
+/**
+ * Groups the keys of every route by the scope bundle they ship in.
+ *
+ * `availableKeys` are the fully qualified locale keys that dynamic keys such
+ * as `` `status.${s}` `` are matched against; static keys don't need them.
+ */
 export function buildScopePlans(
   analysis: ProjectAnalysis,
   availableKeys: Iterable<string>,
@@ -53,7 +52,7 @@ export function buildScopePlans(
 ): ScopeBundlePlan[] {
   const { crossNamespacePacking = false } = options;
   const scopePlans = new Map<string, ScopeBundlePlan>();
-  const allAvailableKeys = [...availableKeys];
+  const matchDynamicKey = createDynamicKeyMatcher(groupByNamespace(availableKeys));
 
   for (const route of analysis.routes) {
     for (const scope of route.scopes) {
@@ -80,17 +79,10 @@ export function buildScopePlans(
         if (!isPrimary && !crossNamespacePacking) continue;
 
         const bucket = isPrimary ? plan.keys : getOrCreate(plan.extras, ns);
-
-        if (!key.dynamic) {
+        if (key.dynamic) {
+          for (const match of matchDynamicKey(key)) bucket.add(match);
+        } else {
           bucket.add(key.key);
-          continue;
-        }
-
-        if (!key.staticPrefix) continue;
-        for (const availableKey of allAvailableKeys) {
-          if (availableKey.startsWith(key.staticPrefix)) {
-            bucket.add(availableKey);
-          }
         }
       }
     }

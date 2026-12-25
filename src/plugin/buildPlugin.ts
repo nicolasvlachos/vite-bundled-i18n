@@ -7,6 +7,7 @@ import { generateReports } from '../extractor/reports';
 import { generateBundles } from '../extractor/bundle-generator';
 import { compileAll } from '../extractor/compiler';
 import { createLocaleStore } from '../extractor/locale-store';
+import type { ImportAlias } from '../extractor/import-resolver';
 import { walkAll } from '../extractor/walker';
 import type { ProjectAnalysis } from '../extractor/walker-types';
 import {
@@ -16,7 +17,9 @@ import {
   type ExtractionCache,
 } from '../extractor/extraction-cache';
 import { resolveCacheConfig, type CacheOptionInput } from '../extractor/cache-config';
+import { plainManifestImport } from './plain-import';
 import { PLUGIN_VERSION } from './version';
+import { loadViteAliases } from './vite-aliases';
 import { buildScopeMap, type PageIdentifierFn } from '../extractor/scope-map';
 import { applyDynamicKeys } from '../extractor/dynamic-keys';
 import {
@@ -166,11 +169,14 @@ export interface ResolvedBuildPaths {
 /**
  * Walk the project and return the full analysis. Creates + persists the
  * extraction cache when enabled. Pure — no emitted artifacts.
+ *
+ * @param aliases - `resolve.alias` of the Vite config, when there is one.
  */
 export function runProjectAnalysis(
   options: EmitI18nBuildArtifactsOptions,
   resolved: ResolvedBuildPaths,
   logger: { warn: (msg: string) => void } = console,
+  aliases: readonly ImportAlias[] = [],
 ): ProjectAnalysis {
   const { rootDir, sharedConfig, buildConfig } = options;
   const { localesDir, extractionScope } = resolved;
@@ -223,6 +229,7 @@ export function runProjectAnalysis(
     extractionScope,
     hookSources: sharedConfig.extraction?.hookSources,
     keyFields: sharedConfig.extraction?.keyFields,
+    aliases,
     cache: extractionCache,
   });
 
@@ -474,15 +481,16 @@ export function emitBundlesArtifacts(
 
 /**
  * Single-shot entry point — analyzes the project and emits every artifact
- * in one pass. Used by the CLI `build` command and by tests. The Vite build
- * plugin splits the work across `buildStart` (analyze + types) and
- * `closeBundle` (bundles) using the three helpers above directly.
+ * in one pass, for build scripts and tests. Import aliases come from the
+ * project's Vite config, if it has one. The Vite build plugin splits the work
+ * across `buildStart` (analyze + types) and `closeBundle` (bundles) using the
+ * three helpers above directly.
  */
 export function emitI18nBuildArtifacts(
   options: EmitI18nBuildArtifactsOptions,
 ): EmitI18nBuildArtifactsResult {
   const resolved = resolveBuildPaths(options);
-  const analysis = runProjectAnalysis(options, resolved);
+  const analysis = runProjectAnalysis(options, resolved, console, loadViteAliases(options.rootDir));
   emitGeneratedArtifacts(analysis, options, resolved);
   const bundlesResult = emitBundlesArtifacts(analysis, options, resolved);
 
@@ -555,6 +563,7 @@ export function i18nBuildPlugin(
     configResolved(config) {
       resolvedConfig = config;
     },
+    ...plainManifestImport,
     buildStart() {
       if (!resolvedConfig) return;
 
@@ -572,7 +581,7 @@ export function i18nBuildPlugin(
       // runProjectAnalysis walks the project AND applies post-walk audits
       // (dynamic-keys injection + strictScopeRegistration). The audit routes
       // through Vite's logger here — keeps warnings in the build output.
-      buildStartAnalysis = runProjectAnalysis(options, resolved, resolvedConfig.logger);
+      buildStartAnalysis = runProjectAnalysis(options, resolved, resolvedConfig.logger, resolvedConfig.resolve?.alias);
       emitGeneratedArtifacts(buildStartAnalysis, options, resolved);
 
       if (buildStartAnalysis && resolvedConfig) {
@@ -595,7 +604,8 @@ export function i18nBuildPlugin(
       // Reuse the analysis from buildStart when available. Falls back to a
       // fresh walk if buildStart didn't fire (e.g. a prod-only helper
       // invoking closeBundle directly in tests).
-      const analysis = buildStartAnalysis ?? runProjectAnalysis(options, resolved);
+      const analysis = buildStartAnalysis
+        ?? runProjectAnalysis(options, resolved, resolvedConfig.logger, resolvedConfig.resolve?.alias);
       const result = emitBundlesArtifacts(analysis, options, resolved);
 
       for (const warning of result.warnings) {

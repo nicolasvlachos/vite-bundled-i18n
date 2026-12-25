@@ -1,10 +1,8 @@
-import type { DictionaryConfig } from '../types';
+import type { DictionaryConfig, NestedTranslations } from '../types';
 import type { CacheManager } from './cache-manager';
 import {
-  buildBundlePath,
   buildLoadPath,
-  fetchBundleFromUrl,
-  fetchNamespaceFromUrl,
+  fetchJson,
 } from '../fetcher';
 import { resolveRequestInit } from '../createI18n';
 import { inferNamespace } from '../resolver';
@@ -55,9 +53,11 @@ export interface CompiledLoader {
    *
    * @param locale - Target locale code.
    * @param name - Dictionary name.
+   * @param applyAfter - Resolves once every dictionary declared before this one
+   *   has been applied. Wait for it before writing translations.
    * @returns `true` when the compiled module was loaded successfully.
    */
-  loadDictionary(locale: string, name: string): Promise<boolean>;
+  loadDictionary(locale: string, name: string, applyAfter?: Promise<void>): Promise<boolean>;
   /**
    * Attempt to load a compiled scope module.
    *
@@ -79,7 +79,7 @@ export interface BundleLoader {
    * Fetches `/{i18nBase}/{locale}/_dict/{name}.json` — one HTTP request
    * containing all namespaces for that dictionary. Deduplicates concurrent
    * calls for the same dictionary.
-   * Rejects when the fetch or compiled import fails.
+   * Rejects when the bundle can't be loaded.
    *
    * @param locale - Target locale code.
    * @param name - Dictionary name from the config.
@@ -87,14 +87,17 @@ export interface BundleLoader {
   loadDictionary(locale: string, name: string): Promise<void>;
 
   /**
-   * Load all configured dictionaries for a locale, in declaration order.
+   * Load all configured dictionaries for a locale.
    *
-   * Each dictionary is one HTTP request. Dictionaries are loaded sequentially
-   * so that priority ordering is respected.
+   * Each dictionary is one HTTP request. Requests run in parallel, but the
+   * responses are applied in declaration order so that priority is respected.
+   * When a dictionary fails, the others are still applied and the first
+   * failure is rethrown.
    *
    * @param locale - Target locale code.
+   * @param names - Load only these. Defaults to every configured dictionary.
    */
-  loadAllDictionaries(locale: string): Promise<void>;
+  loadAllDictionaries(locale: string, names?: string[]): Promise<void>;
 
   /**
    * Load a page/scope bundle for a locale.
@@ -102,7 +105,7 @@ export interface BundleLoader {
    * Fetches `/{i18nBase}/{locale}/{scope}.json` — one HTTP request
    * containing all namespaces needed by that page. In dev namespace mode,
    * the URL uses `/_scope/{namespace}` instead. Deduplicates concurrent calls.
-   * Rejects when the fetch or compiled import fails.
+   * Rejects when the bundle can't be loaded.
    *
    * @param locale - Target locale code.
    * @param scope - Scope identifier (e.g. `"products"` or `"products.show"`).
@@ -160,11 +163,8 @@ export function createBundleLoader(
   /** Tracks whether the fetch-error callback has already been invoked. */
   let fetchErrorEmitted = false;
 
-  /** In-flight dictionary load promises, keyed by `{locale}:{name}`. */
-  const inFlightDictionaryLoads = new Map<string, Promise<void>>();
-
-  /** In-flight scope load promises, keyed by `{locale}:{scope}`. */
-  const inFlightScopeLoads = new Map<string, Promise<void>>();
+  /** In-flight loads, keyed by `{type}:{locale}:{name}`. */
+  const inFlightLoads = new Map<string, Promise<void>>();
 
   // -- Internal helpers ------------------------------------------------------
 
@@ -178,68 +178,120 @@ export function createBundleLoader(
     }
   }
 
+  /** Fetch a resource with the configured URL and request options. */
+  async function fetchResource<T>(
+    locale: string,
+    type: 'dictionary' | 'scope' | 'namespace',
+    name: string,
+    base: string,
+    file = name,
+  ): Promise<T> {
+    const init = await resolveRequestInit(config.requestInit);
+    return fetchJson<T>(
+      config.resolveUrl ? config.resolveUrl(locale, type, name) : buildLoadPath(base, locale, file),
+      init,
+      type === 'namespace' ? 'translations' : 'translation bundle',
+    );
+  }
+
   // -- Load methods ----------------------------------------------------------
 
-  async function loadDictionary(locale: string, name: string): Promise<void> {
-    const dictKey = `${locale}:${name}`;
-    if (cache.isDictionaryLoaded(locale, name)) return;
-
-    const inFlight = inFlightDictionaryLoads.get(dictKey);
+  /**
+   * Load a dictionary or scope: the compiled module if there is one, otherwise
+   * the JSON bundle. Calls for one that is already loading share its promise.
+   *
+   * @param bundleName - Name of the JSON bundle.
+   * @param applyAfter - Wait for this before translations are applied.
+   */
+  function loadBundle(
+    type: 'dictionary' | 'scope',
+    locale: string,
+    name: string,
+    bundleName: string,
+    loadCompiled: (() => Promise<boolean>) | undefined,
+    applyAfter?: Promise<void>,
+  ): Promise<void> {
+    const key = `${type}:${locale}:${name}`;
+    const inFlight = inFlightLoads.get(key);
     if (inFlight) return inFlight;
 
-    const dictConfig = config.dictionaries?.[name];
-    if (!dictConfig) return;
-
-    const loadPromise = (async () => {
+    const load = (async () => {
       try {
-        // Try compiled runtime first
-        if (options.compiledLoader) {
-          const loaded = await options.compiledLoader.loadDictionary(locale, name);
-          if (loaded) {
-            cache.markDictionaryLoaded(locale, name);
-            return;
+        // A compiled module puts its translations in place by itself.
+        const compiled = loadCompiled && await loadCompiled();
+        const bundle = compiled
+          ? {}
+          : await fetchResource<Record<string, NestedTranslations>>(locale, type, name, i18nBase, bundleName);
+        if (applyAfter) await applyAfter;
+
+        // One change event for the whole bundle, once it counts as loaded.
+        cache.suppressEvents();
+        try {
+          for (const [namespace, data] of Object.entries(bundle)) {
+            cache.addResources(locale, namespace, data, {
+              source: type,
+              pinned: type === 'dictionary' && pinDictionaries,
+            });
           }
+          if (type === 'scope') cache.markScopeLoaded(locale, name, true);
+          else cache.markDictionaryLoaded(locale, name);
+          cache.notifyResourcesChange();
+        } finally {
+          cache.resumeEvents();
         }
-
-        const reqInit = await resolveRequestInit(config.requestInit);
-        const url = config.resolveUrl
-          ? config.resolveUrl(locale, 'dictionary', name)
-          : buildBundlePath(i18nBase, locale, `_dict/${name}`);
-        const bundle = await fetchBundleFromUrl(url, reqInit);
-
-        for (const [namespace, data] of Object.entries(bundle)) {
-          cache.addResources(locale, namespace, data, {
-            source: 'dictionary',
-            pinned: pinDictionaries,
-          });
-        }
-        cache.markDictionaryLoaded(locale, name);
-        cache.evictUnused(locale);
+        if (!compiled) cache.evictUnused(locale);
       } catch (error) {
         handleFetchError();
         throw error;
       }
     })().finally(() => {
-      inFlightDictionaryLoads.delete(dictKey);
+      inFlightLoads.delete(key);
     });
 
-    inFlightDictionaryLoads.set(dictKey, loadPromise);
-    return loadPromise;
+    inFlightLoads.set(key, load);
+    return load;
   }
 
-  async function loadAllDictionaries(locale: string): Promise<void> {
+  async function loadDictionary(
+    locale: string,
+    name: string,
+    applyAfter?: Promise<void>,
+  ): Promise<void> {
+    if (!config.dictionaries?.[name] || cache.isDictionaryLoaded(locale, name)) return;
+
+    const compiled = options.compiledLoader;
+    return loadBundle(
+      'dictionary',
+      locale,
+      name,
+      `_dict/${name}`,
+      compiled && (() => (applyAfter
+        ? compiled.loadDictionary(locale, name, applyAfter)
+        : compiled.loadDictionary(locale, name))),
+      applyAfter,
+    );
+  }
+
+  async function loadAllDictionaries(locale: string, names?: string[]): Promise<void> {
     if (!config.dictionaries) return;
 
-    // Load in declaration order, sequentially (priority matters)
+    // Request everything at once, but let each dictionary apply only after the
+    // ones declared before it (priority matters).
+    const loads: Promise<void>[] = [];
+    let previous: Promise<void> | undefined;
     for (const name of Object.keys(config.dictionaries)) {
-      await loadDictionary(locale, name);
+      if (names && !names.includes(name)) continue;
+      const load = loadDictionary(locale, name, previous);
+      loads.push(load);
+      previous = load.catch(() => {});
     }
+
+    const results = await Promise.allSettled(loads);
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure) throw failure.reason;
   }
 
   async function loadScope(locale: string, scope: string): Promise<void> {
-    const scopeKey = `${locale}:${scope}`;
-    const namespace = inferNamespace(scope);
-
     if (cache.isScopeLoaded(locale, scope)) return;
 
     // NOTE (v0.7.1): the previous "if devNamespaceMode AND namespace
@@ -255,54 +307,20 @@ export function createBundleLoader(
     // namespace, which includes B's keys). Short-circuiting on
     // namespace-loaded silently returned with B's keys missing from the
     // store. Now we always go through the fetch path; the existing
-    // `inFlightScopeLoads` dedup + `loadedScopes` Set + the store's
+    // in-flight dedup + `loadedScopes` Set + the store's
     // deep-merge in `mergeTranslations` together produce correct
     // behavior with no measurable regression in the full-namespace case
     // (one extra HTTP fetch returning identical bytes that deep-merge
     // to a no-op).
 
-    const inFlight = inFlightScopeLoads.get(scopeKey);
-    if (inFlight) return inFlight;
-
-    const loadPromise = (async () => {
-      try {
-        // Try compiled runtime first
-        if (options.compiledLoader) {
-          const loaded = await options.compiledLoader.loadScope(locale, scope);
-          if (loaded) {
-            cache.markScopeLoaded(locale, scope, true);
-            return;
-          }
-        }
-
-        const reqInit = await resolveRequestInit(config.requestInit);
-        const url = config.resolveUrl
-          ? config.resolveUrl(locale, 'scope', scope)
-          : buildBundlePath(
-            i18nBase,
-            locale,
-            devNamespaceMode ? `_scope/${namespace}` : scope,
-          );
-        const bundle = await fetchBundleFromUrl(url, reqInit);
-
-        for (const [ns, data] of Object.entries(bundle)) {
-          cache.addResources(locale, ns, data, {
-            source: 'scope',
-            pinned: false,
-          });
-        }
-        cache.markScopeLoaded(locale, scope, true);
-        cache.evictUnused(locale);
-      } catch (error) {
-        handleFetchError();
-        throw error;
-      }
-    })().finally(() => {
-      inFlightScopeLoads.delete(scopeKey);
-    });
-
-    inFlightScopeLoads.set(scopeKey, loadPromise);
-    return loadPromise;
+    const compiled = options.compiledLoader;
+    return loadBundle(
+      'scope',
+      locale,
+      scope,
+      devNamespaceMode ? `_scope/${inferNamespace(scope)}` : scope,
+      compiled && (() => compiled.loadScope(locale, scope)),
+    );
   }
 
   async function loadNamespaces(
@@ -310,22 +328,17 @@ export function createBundleLoader(
     namespaces: string[],
   ): Promise<void> {
     for (const ns of namespaces) {
-      if (!cache.isNamespaceLoaded(locale, ns)) {
-        try {
-          const reqInit = await resolveRequestInit(config.requestInit);
-          const nsUrl = config.resolveUrl
-            ? config.resolveUrl(locale, 'namespace', ns)
-            : buildLoadPath(config.localesDir, locale, ns);
-          const data = await fetchNamespaceFromUrl(nsUrl, reqInit);
-          cache.addResources(locale, ns, data, {
-            source: 'manual',
-            pinned: false,
-          });
-          cache.evictUnused(locale);
-        } catch (error) {
-          handleFetchError();
-          throw error;
-        }
+      if (cache.isNamespaceLoaded(locale, ns)) continue;
+      try {
+        cache.addResources(
+          locale,
+          ns,
+          await fetchResource<NestedTranslations>(locale, 'namespace', ns, config.localesDir),
+        );
+        cache.evictUnused(locale);
+      } catch (error) {
+        handleFetchError();
+        throw error;
       }
     }
   }

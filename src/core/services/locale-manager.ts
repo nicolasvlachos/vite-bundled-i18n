@@ -6,8 +6,8 @@ import type { CacheManager } from './cache-manager';
 // ---------------------------------------------------------------------------
 
 /**
- * Manages the active locale, orchestrates locale changes (loading all
- * required bundles for the new locale), and handles HMR resource reloading.
+ * Manages the active locale and orchestrates locale changes (loading all
+ * required bundles for the new locale).
  */
 export interface LocaleManager {
   /**
@@ -24,7 +24,9 @@ export interface LocaleManager {
    * was previously loaded under the old locale. Listeners are notified after
    * all resources are ready.
    *
-   * If the requested locale is already active, this is a no-op.
+   * If the requested locale is already active, this only cancels a switch
+   * that is still loading. When calls overlap, the last one wins: an earlier
+   * call still resolves, but no longer changes the locale.
    *
    * @param locale - The locale code to switch to.
    */
@@ -37,17 +39,6 @@ export interface LocaleManager {
    * @returns A function that removes the listener.
    */
   onLocaleChange(callback: (locale: string) => void): () => void;
-
-  /**
-   * Reload all currently loaded resources for a locale.
-   *
-   * Unloads the locale from the cache, then reloads every dictionary
-   * sequentially and every scope in parallel. Resource-change events are
-   * suppressed during the reload and a single event is emitted at the end.
-   *
-   * @param locale - The locale code whose resources should be reloaded.
-   */
-  reloadResources(locale: string): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -57,13 +48,12 @@ export interface LocaleManager {
 /**
  * Create a new {@link LocaleManager} instance.
  *
- * The manager tracks the active locale, orchestrates locale switches by
- * loading all required bundles through the {@link BundleLoader}, and provides
- * HMR-friendly resource reloading via the {@link CacheManager}.
+ * The manager tracks the active locale and orchestrates locale switches by
+ * loading all required bundles through the {@link BundleLoader}.
  *
  * @param initialLocale - The locale code to start with.
  * @param loader - The bundle loader used to fetch dictionaries and scopes.
- * @param cache - The cache manager used to query and invalidate loaded resources.
+ * @param cache - The cache manager used to query loaded resources.
  * @returns A configured {@link LocaleManager}.
  */
 export function createLocaleManager(
@@ -72,6 +62,7 @@ export function createLocaleManager(
   cache: CacheManager,
 ): LocaleManager {
   let currentLocale = initialLocale;
+  let latestRequest = 0;
   const localeListeners = new Set<(locale: string) => void>();
 
   function getLocale(): string {
@@ -79,6 +70,7 @@ export function createLocaleManager(
   }
 
   async function changeLocale(locale: string): Promise<void> {
+    const request = ++latestRequest;
     if (locale === currentLocale) return;
 
     // Load all dictionaries for the new locale
@@ -94,6 +86,8 @@ export function createLocaleManager(
       );
     }
 
+    if (request !== latestRequest) return;
+
     currentLocale = locale;
     for (const listener of localeListeners) {
       listener(locale);
@@ -107,30 +101,9 @@ export function createLocaleManager(
     };
   }
 
-  async function reloadResources(locale: string): Promise<void> {
-    const dictionaries = cache.getLoadedDictionaries(locale);
-    const scopes = cache.getLoadedScopes(locale);
-
-    if (dictionaries.length === 0 && scopes.length === 0) return;
-
-    cache.suppressEvents();
-    try {
-      cache.unloadLocale(locale);
-
-      for (const dictionary of dictionaries) {
-        await loader.loadDictionary(locale, dictionary);
-      }
-
-      await Promise.allSettled(scopes.map((scope) => loader.loadScope(locale, scope)));
-    } finally {
-      cache.resumeEvents();
-    }
-  }
-
   return {
     getLocale,
     changeLocale,
     onLocaleChange,
-    reloadResources,
   };
 }

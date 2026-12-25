@@ -414,6 +414,19 @@ describe('createI18n', () => {
     expect(instance.translate('en', 'products.show.title')).toBe('Details');
   });
 
+  it.each(['shared', 'shared.'])('records "%s", which names no key, under its namespace', (key) => {
+    const instance = createI18n(baseConfig);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    expect(instance.translate('en', key)).toBe(key);
+
+    expect(instance.getKeyUsage()).toMatchObject([
+      { key, namespace: 'shared', resolvedFrom: 'fallback-string' },
+    ]);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
   it('tracks key usage for dev diagnostics', () => {
     const instance = createI18n(baseConfig);
     instance.addResources('en', 'shared', { ok: 'OK' });
@@ -846,6 +859,26 @@ describe('createI18n', () => {
     expect(missesAfter[0].key).toBe('products.index.still-missing');
 
     warnSpy.mockRestore();
+  });
+
+  it('evicts nothing on a locale change when nothing is mounted', async () => {
+    vi.mocked(globalThis.fetch).mockImplementation(async (url) => ({
+      ok: true,
+      json: async () => (String(url).includes('_dict') ? { shared: { ok: 'OK' } } : { title: 'Cart' }),
+    }) as Response);
+    const instance = createI18n({
+      ...baseConfig,
+      dictionaries: { global: { keys: ['shared'] } },
+      cache: { runtime: { eviction: 'lru', maxLocales: 1 } },
+    });
+    await instance.loadAllDictionaries('en');
+    await instance.loadAllDictionaries('bg');
+    await instance.loadNamespaces('bg', ['cart']);
+    await instance.changeLocale('bg');
+
+    await instance.changeLocale('en');
+
+    expect(instance.getLoadedNamespaces('bg')).toEqual(['shared', 'cart']);
   });
 
   it('does not evict pinned dictionary namespaces under namespace pressure', async () => {

@@ -3,13 +3,13 @@ import type { I18nInstance } from '../core/types';
 
 /**
  * Context value passed from I18nProvider to consumers.
- * Includes the i18n instance and a version counter that increments
- * whenever the store is updated (dictionaries loaded, locale changed).
- * The version forces useMemo in useI18n to re-create the t function.
+ *
+ * Holds only what rarely changes. Updates to translations reach components
+ * through the subscription in `useI18n`, so that loading a bundle doesn't
+ * re-render every consumer.
  */
 export interface I18nContextValue {
   instance: I18nInstance;
-  version: number;
   dictsReady: boolean;
 }
 

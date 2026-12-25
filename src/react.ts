@@ -12,7 +12,7 @@ export { useGate } from './react/useGate';
 export { GateBoundary } from './react/GateBoundary';
 export { DevToolbar } from './react/DevToolbar';
 export { I18nBoundary } from './react/I18nBoundary';
-export { mountI18nDevtools } from './devtools/mountDevtools';
+export { mountI18nDevtools } from './devtools';
 export type { I18nBoundaryProps } from './react/I18nBoundary';
 export type { I18nProviderProps } from './react/I18nProvider';
 export type { DevToolbarProps } from './react/DevToolbar';

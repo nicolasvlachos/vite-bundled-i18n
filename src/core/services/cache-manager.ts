@@ -5,7 +5,8 @@ import type {
   RuntimeCacheConfig,
 } from '../types';
 import { createStore, type ResourceStore } from '../store';
-import { inferNamespace } from '../resolver';
+import { extractSubkey, getPath, inferNamespace } from '../resolver';
+import type { LookupSource } from '../translation-subscription';
 
 // ---------------------------------------------------------------------------
 // Types / interfaces
@@ -17,16 +18,6 @@ export interface CacheManagerConfig {
   dictionaries?: Record<string, DictionaryConfig>;
   /** Cache / eviction settings. */
   cache?: { runtime?: 'memory' | 'none' | RuntimeCacheConfig };
-}
-
-/** Resolved runtime-cache settings used internally. */
-interface ResolvedRuntimeCache {
-  strategy: 'memory' | 'none';
-  eviction: 'none' | 'lru';
-  maxLocales?: number;
-  maxNamespaces?: number;
-  maxBytes?: number;
-  pinDictionaries: boolean;
 }
 
 /**
@@ -171,7 +162,9 @@ export interface CacheManager {
   /**
    * Run LRU eviction against the configured constraints.
    *
-   * Pinned namespaces and the current locale are protected from eviction.
+   * Pinned namespaces, the current locale and whatever is on screen are
+   * protected from eviction. Memory can stay above the limits because of that:
+   * evicting what a page needs only makes it load the same thing again.
    *
    * @param currentLocale - The active locale, which is protected from locale-level eviction.
    */
@@ -184,6 +177,12 @@ export interface CacheManager {
    * @returns A function that removes the listener.
    */
   onResourcesChange(callback: () => void): () => void;
+
+  /**
+   * Emit a resource-change event for data that lives outside the store, such
+   * as compiled modules. Honors {@link suppressEvents}.
+   */
+  notifyResourcesChange(): void;
 
   /**
    * Suppress resource-change events. Calls nest: each `suppressEvents` must
@@ -216,51 +215,15 @@ const KEY_SEP = ':';
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/** Resolve config shorthand into a concrete runtime-cache settings object. */
-function resolveRuntimeCache(config: CacheManagerConfig): ResolvedRuntimeCache {
-  const runtime = config.cache?.runtime;
-
-  if (runtime === 'none') {
-    return { strategy: 'none', eviction: 'none', pinDictionaries: false };
-  }
-
-  if (runtime === 'memory' || runtime == null) {
-    return { strategy: 'memory', eviction: 'none', pinDictionaries: true };
-  }
-
-  return {
-    strategy: runtime.strategy ?? 'memory',
-    eviction: runtime.eviction ?? 'none',
-    maxLocales: runtime.maxLocales,
-    maxNamespaces: runtime.maxNamespaces,
-    maxBytes: runtime.maxBytes,
-    pinDictionaries: runtime.pinDictionaries ?? true,
-  };
-}
-
-/** Build a composite key for scope/dictionary tracking sets. */
+/** Build a composite key for scope/dictionary tracking. */
 function compositeKey(locale: string, id: string): string {
   return `${locale}${KEY_SEP}${id}`;
 }
 
-/** Extract the sub-key portion of a scope identifier, if any. */
-function getScopeSubkey(scope: string): string | undefined {
-  const dot = scope.indexOf('.');
-  return dot === -1 ? undefined : scope.slice(dot + 1);
-}
-
-/** Walk a nested translations object along a dot-separated path. */
-function pathExists(data: NestedTranslations, keyPath: string): boolean {
-  const segments = keyPath.split('.');
-  let current: NestedTranslations | string = data;
-
-  for (const segment of segments) {
-    if (typeof current !== 'object' || current === null) return false;
-    current = current[segment];
-    if (current === undefined) return false;
-  }
-
-  return true;
+/** The scopes or dictionaries that are tracked for a locale. */
+function idsOf(keys: Iterable<string>, locale: string): string[] {
+  const prefix = compositeKey(locale, '');
+  return [...keys].filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length));
 }
 
 /** Check whether a dictionary config references a given namespace. */
@@ -268,16 +231,12 @@ function dictionaryTouchesNamespace(
   dict: DictionaryConfig,
   namespace: string,
 ): boolean {
-  if ((dict.keys ?? []).includes(namespace)) return true;
-
-  return (dict.include ?? []).some((pattern) => {
-    if (pattern === namespace || pattern === `${namespace}.*`) return true;
-    if (pattern.startsWith(`${namespace}.`)) return true;
-    if (!pattern.includes('.') && pattern.endsWith('*')) {
-      return namespace.startsWith(pattern.slice(0, -1));
-    }
-    return false;
-  });
+  return (dict.keys ?? []).includes(namespace) || (dict.include ?? []).some((pattern) => (
+    // `cart`, `cart.*` and `cart.show.*`, but not `cartoon`.
+    `${pattern}.`.startsWith(`${namespace}.`)
+    // `car*`
+    || (!pattern.includes('.') && pattern.endsWith('*') && namespace.startsWith(pattern.slice(0, -1)))
+  ));
 }
 
 /**
@@ -289,15 +248,10 @@ function dictionaryTouchesNamespace(
  * total-function.
  */
 function countLeaves(data: NestedTranslations | null | undefined): number {
-  if (data == null) return 0;
   let count = 0;
-  for (const value of Object.values(data)) {
-    if (value === null || value === undefined) continue;
-    if (typeof value === 'string') {
-      count += 1;
-    } else if (typeof value === 'object' && !Array.isArray(value)) {
-      count += countLeaves(value);
-    }
+  for (const value of Object.values(data ?? {})) {
+    if (typeof value === 'string') count += 1;
+    else if (typeof value === 'object' && !Array.isArray(value)) count += countLeaves(value);
   }
   return count;
 }
@@ -321,18 +275,22 @@ function countLeaves(data: NestedTranslations | null | undefined): number {
  *   that inference is unsound — scopes sharing a namespace receive
  *   different tree-shaken slices — so the flag is now a no-op. Kept on
  *   the signature to avoid breaking any test harness that passes it.
+ * @param options.users - What is mounted. Eviction leaves alone what they need.
+ * @param options.getLocale - The locale on screen.
  * @returns A configured {@link CacheManager}.
  */
 export function createCacheManager(
   config: CacheManagerConfig = {},
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- see JSDoc above
-  _options: { devNamespaceMode?: boolean } = {},
+  options: {
+    devNamespaceMode?: boolean;
+    users?: LookupSource['users'];
+    getLocale?: () => string;
+  } = {},
 ): CacheManager {
   const store = createStore();
-  const runtimeCache = resolveRuntimeCache(config);
 
-  const loadedScopes = new Set<string>();
-  const emptyLoadedScopes = new Set<string>();
+  /** Loaded scopes, and whether they count as loaded without any data. */
+  const loadedScopes = new Map<string, boolean>();
   const loadedDicts = new Set<string>();
 
   const resourceListeners = new Set<() => void>();
@@ -354,54 +312,28 @@ export function createCacheManager(
   // -- Scope data helpers ---------------------------------------------------
 
   function scopeHasStoredData(locale: string, scope: string): boolean {
-    const namespace = inferNamespace(scope);
-    const resource = store.getResource(locale, namespace);
+    const resource = store.getResource(locale, inferNamespace(scope));
     if (!resource) return false;
 
-    const subkey = getScopeSubkey(scope);
-    if (!subkey) return Object.keys(resource).length > 0;
-
-    return pathExists(resource, subkey);
+    const subkey = extractSubkey(scope);
+    return subkey
+      ? getPath(resource, subkey) !== undefined
+      : Object.keys(resource).length > 0;
   }
 
   // -- Load-marker management -----------------------------------------------
 
-  function clearLoadMarkersForNamespace(locale: string, namespace: string): void {
-    for (const scopeKey of [...loadedScopes]) {
-      const sepIdx = scopeKey.indexOf(KEY_SEP);
-      const scopeLocale = scopeKey.slice(0, sepIdx);
-      const scope = scopeKey.slice(sepIdx + 1);
-      if (scopeLocale !== locale) continue;
-      const scopeNs = inferNamespace(scope);
-      if (scopeNs === namespace) {
-        loadedScopes.delete(scopeKey);
-        emptyLoadedScopes.delete(scopeKey);
+  /** Forget what is loaded for a locale, or only what a namespace is part of. */
+  function clearLoadMarkers(locale: string, namespace?: string): void {
+    for (const scope of idsOf(loadedScopes.keys(), locale)) {
+      if (namespace === undefined || inferNamespace(scope) === namespace) {
+        loadedScopes.delete(compositeKey(locale, scope));
       }
     }
-
-    for (const dictKey of [...loadedDicts]) {
-      const sepIdx = dictKey.indexOf(KEY_SEP);
-      const dictLocale = dictKey.slice(0, sepIdx);
-      const dictName = dictKey.slice(sepIdx + 1);
-      if (dictLocale !== locale) continue;
-      const dictConfig = config.dictionaries?.[dictName];
-      if (dictConfig && dictionaryTouchesNamespace(dictConfig, namespace)) {
-        loadedDicts.delete(dictKey);
-      }
-    }
-  }
-
-  function clearLoadMarkersForLocale(locale: string): void {
-    const prefix = `${locale}${KEY_SEP}`;
-    for (const key of [...loadedScopes]) {
-      if (key.startsWith(prefix)) {
-        loadedScopes.delete(key);
-        emptyLoadedScopes.delete(key);
-      }
-    }
-    for (const key of [...loadedDicts]) {
-      if (key.startsWith(prefix)) {
-        loadedDicts.delete(key);
+    for (const name of idsOf(loadedDicts, locale)) {
+      const dict = config.dictionaries?.[name];
+      if (namespace === undefined || (dict && dictionaryTouchesNamespace(dict, namespace))) {
+        loadedDicts.delete(compositeKey(locale, name));
       }
     }
   }
@@ -410,20 +342,13 @@ export function createCacheManager(
 
   const manager: CacheManager = {
     addResources(locale, namespace, data, opts) {
-      store.addResources(locale, namespace, data, {
-        source: opts?.source ?? 'manual',
-        pinned: opts?.pinned ?? false,
-      });
+      store.addResources(locale, namespace, data, { source: 'manual', ...opts });
       emitResourcesChange();
     },
 
-    getResource(locale, namespace) {
-      return store.getResource(locale, namespace);
-    },
+    getResource: store.getResource,
 
-    isNamespaceLoaded(locale, namespace) {
-      return store.hasNamespace(locale, namespace);
-    },
+    isNamespaceLoaded: store.hasNamespace,
 
     isScopeLoaded(locale, scope) {
       // NOTE (v0.7.1): the previous "if devNamespaceMode AND store has
@@ -436,9 +361,7 @@ export function createCacheManager(
       // single source of truth for "has this exact scope been loaded?"
       // — symmetric with how production scope-id bundles already work.
       const key = compositeKey(locale, scope);
-      return loadedScopes.has(key) && (
-        emptyLoadedScopes.has(key) || scopeHasStoredData(locale, scope)
-      );
+      return loadedScopes.get(key) || (loadedScopes.has(key) && scopeHasStoredData(locale, scope));
     },
 
     isDictionaryLoaded(locale, name) {
@@ -446,20 +369,9 @@ export function createCacheManager(
     },
 
     markScopeLoaded(locale, scope, allowEmpty = false) {
-      const key = compositeKey(locale, scope);
-      loadedScopes.add(key);
-
-      if (scopeHasStoredData(locale, scope)) {
-        emptyLoadedScopes.delete(key);
-        return;
-      }
-
-      if (allowEmpty) {
-        emptyLoadedScopes.add(key);
-        return;
-      }
-
-      emptyLoadedScopes.delete(key);
+      // Look at the data first, also when `allowEmpty` is off: it counts as
+      // using the namespace, which eviction goes by.
+      loadedScopes.set(compositeKey(locale, scope), !scopeHasStoredData(locale, scope) && allowEmpty);
     },
 
     markDictionaryLoaded(locale, name) {
@@ -474,103 +386,81 @@ export function createCacheManager(
     },
 
     getLoadedScopes(locale) {
-      const prefix = `${locale}${KEY_SEP}`;
-      return [...loadedScopes]
-        .filter((k) => k.startsWith(prefix))
-        .map((k) => k.slice(prefix.length))
+      return idsOf(loadedScopes.keys(), locale)
         .filter((scope) => manager.isScopeLoaded(locale, scope))
         .sort();
     },
 
     getLoadedDictionaries(locale) {
-      const prefix = `${locale}${KEY_SEP}`;
-      return [...loadedDicts]
-        .filter((k) => k.startsWith(prefix))
-        .map((k) => k.slice(prefix.length))
-        .sort();
+      return idsOf(loadedDicts, locale).sort();
     },
 
     getCacheStats() {
-      const stats = store.getStats();
       return {
-        ...stats,
+        ...store.getStats(),
         loadedScopes: loadedScopes.size,
         loadedDictionaries: loadedDicts.size,
       };
     },
 
     getResidentKeyCount(locale) {
-      const entries = store.getEntries().filter((e) => e.locale === locale);
-      let total = 0;
-      for (const entry of entries) {
-        total += countLeaves(entry.data);
-      }
-      return total;
+      return store.getEntries()
+        .reduce((total, entry) => total + (entry.locale === locale ? countLeaves(entry.data) : 0), 0);
     },
 
     unloadLocale(locale) {
       store.removeLocale(locale);
-      clearLoadMarkersForLocale(locale);
+      clearLoadMarkers(locale);
       emitResourcesChange();
     },
 
     unloadNamespace(locale, namespace) {
       store.removeNamespace(locale, namespace);
-      clearLoadMarkersForNamespace(locale, namespace);
+      clearLoadMarkers(locale, namespace);
       emitResourcesChange();
     },
 
     evictUnused(currentLocale) {
-      if (runtimeCache.strategy === 'none' || runtimeCache.eviction === 'none') {
-        return;
-      }
+      // The shorthands 'memory' and 'none' have no limits.
+      const limits = (config.cache?.runtime ?? {}) as RuntimeCacheConfig;
+      if (limits.strategy === 'none' || limits.eviction !== 'lru') return;
+      const { maxLocales = Infinity, maxNamespaces = Infinity, maxBytes = Infinity } = limits;
 
-      const entries = store.getEntries();
-      const nonPinned = entries
-        .filter((e) => !e.pinned)
+      // Least recently used first.
+      const candidates = store.getEntries()
+        .filter((entry) => !entry.pinned)
         .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
 
-      const evictOne = () => {
-        const candidate = nonPinned.shift();
-        if (!candidate) return false;
-        store.removeNamespace(candidate.locale, candidate.namespace);
-        clearLoadMarkersForNamespace(candidate.locale, candidate.namespace);
-        return true;
-      };
+      const used = new Set<string>();
+      for (const user of options.users ?? []) {
+        user((locale, namespace) => {
+          used.add(compositeKey(locale, namespace));
+          // They are about to need the same in a language that is loading.
+          if (locale === options.getLocale?.()) used.add(compositeKey(currentLocale, namespace));
+        });
+      }
+      const isUsed = ({ locale, namespace }: { locale: string; namespace: string }) =>
+        used.has(compositeKey(locale, namespace)) || (
+          used.has(compositeKey(locale, ''))
+          && Object.values(config.dictionaries ?? {}).some((dict) => dictionaryTouchesNamespace(dict, namespace))
+        );
 
-      if (runtimeCache.maxLocales !== undefined) {
-        while (store.getStats().totalLocales > runtimeCache.maxLocales) {
-          const localeCandidates = new Map<string, number>();
-          for (const entry of nonPinned) {
-            const prev = localeCandidates.get(entry.locale) ?? Number.POSITIVE_INFINITY;
-            localeCandidates.set(entry.locale, Math.min(prev, entry.lastAccessedAt));
-          }
-
-          const localeToEvict = [...localeCandidates.entries()]
-            .filter(([loc]) => loc !== currentLocale)
-            .sort((a, b) => a[1] - b[1])[0]?.[0];
-
-          if (!localeToEvict) break;
-          store.removeLocale(localeToEvict);
-          clearLoadMarkersForLocale(localeToEvict);
-          for (let i = nonPinned.length - 1; i >= 0; i--) {
-            if (nonPinned[i].locale === localeToEvict) {
-              nonPinned.splice(i, 1);
-            }
-          }
-        }
+      for (const { locale } of candidates) {
+        if (store.getStats().totalLocales <= maxLocales) break;
+        if (
+          locale === currentLocale
+          || store.getEntries().some((entry) => entry.locale === locale && isUsed(entry))
+        ) continue;
+        store.removeLocale(locale);
+        clearLoadMarkers(locale);
       }
 
-      if (runtimeCache.maxNamespaces !== undefined) {
-        while (store.getStats().totalNamespaces > runtimeCache.maxNamespaces) {
-          if (!evictOne()) break;
-        }
-      }
-
-      if (runtimeCache.maxBytes !== undefined) {
-        while (store.getStats().approxTotalBytes > runtimeCache.maxBytes) {
-          if (!evictOne()) break;
-        }
+      for (const entry of candidates) {
+        const { totalNamespaces, approxTotalBytes } = store.getStats();
+        if (totalNamespaces <= maxNamespaces && approxTotalBytes <= maxBytes) break;
+        if (isUsed(entry)) continue;
+        store.removeNamespace(entry.locale, entry.namespace);
+        clearLoadMarkers(entry.locale, entry.namespace);
       }
     },
 
@@ -580,6 +470,8 @@ export function createCacheManager(
         resourceListeners.delete(callback);
       };
     },
+
+    notifyResourcesChange: emitResourcesChange,
 
     suppressEvents() {
       suppressionDepth += 1;

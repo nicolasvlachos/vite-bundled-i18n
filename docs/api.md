@@ -12,6 +12,9 @@ Public subpaths:
 - `vite-bundled-i18n/plugin`
 - `vite-bundled-i18n/generated` — plugin-emitted `PAGE_SCOPE_MAP` and `I18nPageIdentifier`, plus key-level typing
 - `vite-bundled-i18n/testing` — synchronous test helpers (`createTestI18n`, `I18nTestProvider`, `createI18nTestPlugin`)
+- `vite-bundled-i18n/eslint` — ESLint rules for patterns the extractor can't see ([README](../README.md#eslint-plugin))
+
+The package also has a [command line tool](#cli).
 
 ## Core
 
@@ -37,11 +40,12 @@ const i18n = createI18n({
 
 Important config fields:
 
-- `dictionaries` — supports `keys`, `include`, `priority`, `pinned`
+- `dictionaries` — supports `keys`, `include`, `exclude`, `priority`, `pinned`
 - `requestInit` — custom `fetch()` options (headers, credentials, cache). Static object or function.
-- `cache` — in-memory eviction settings
-- `compiled` — compiled-manifest loading in production
-- `publicBase` — overrides the build-injected base path for bundle fetches (useful for CDN or reverse proxy)
+- `cache` — limits for what is kept in memory ([below](#cache))
+- `compiled` — compiled modules or JSON in production ([below](#compiled))
+- `publicBase` — where the bundles are, when that isn't where the build put them (CDN, reverse proxy). Include the assets directory: `https://cdn.example.com/admin/__i18n`
+- `resolveUrl` — full control over every URL ([below](#resolveurl))
 
 ```ts
 requestInit?: RequestInit | (() => RequestInit | Promise<RequestInit>)
@@ -63,6 +67,8 @@ requestInit: async () => ({
   headers: { Authorization: `Bearer ${await getToken()}` },
 })
 ```
+
+A request that fails because of the network, or with status 408, 429, 502, 503 or 504, is tried again after 0.25 s and after 1 s. Other errors are reported right away. The function form of `requestInit` runs once per load, not once per attempt.
 
 ### `resolveUrl`
 
@@ -102,7 +108,9 @@ resolveUrl: (locale, type, name) =>
 
 When `resolveUrl` is not set, the runtime uses `publicBase` (or build-injected `__VITE_I18N_BASE__`) with the default URL patterns.
 
-Keep the runtime cache shape but without `fetch`:
+### `cache`
+
+Limits how many translations stay in memory. Without it, everything that was loaded stays.
 
 ```ts
 cache: {
@@ -117,14 +125,33 @@ cache: {
 }
 ```
 
-Example compiled shape:
+With `eviction: 'lru'`, the least recently used translations are dropped once a limit is exceeded. They are loaded again when they are needed.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `eviction` | `'none'` | The limits below only apply with `'lru'` |
+| `maxLocales`, `maxNamespaces` | no limit | How many to keep |
+| `maxBytes` | no limit | Approximate size of all namespaces together |
+| `pinDictionaries` | `true` | Never drop dictionaries |
+| `strategy` | `'memory'` | `'none'` turns eviction off |
+
+The limits apply to what isn't in use. Eviction leaves alone what mounted `useI18n()` components show, the scopes they asked for, and the dictionaries they wait for. So the cache can be over its limits while a page needs it, and goes back within them the next time something loads after those components are gone. Texts read in other ways, such as with the global `t()`, don't count as in use.
+
+### `compiled`
 
 ```ts
 compiled: {
   enabled?: boolean | 'auto'
   manifestUrl?: string
+  loadManifest?: () => Promise<CompiledManifestModule>
 }
 ```
+
+- `enabled` — `'auto'` (the default) uses compiled modules when the build wrote them, and never in dev. `false` always fetches JSON. In the shared config, `false` also tells the build not to write them.
+- `manifestUrl` — where `compiled/manifest.js` is, if not where the build put it.
+- `loadManifest` — loads the manifest yourself, for example in tests or on a server.
+
+A manifest or module that can't be loaded is replaced by its JSON bundle. The [guide](./getting-started.md#11-compiled-mode-vs-json-mode) compares both modes.
 
 ### `instance.addLoadingScope(scope)` / `instance.removeLoadingScope(scope)`
 
@@ -140,23 +167,25 @@ i18n.removeLoadingScope('products.index')
 
 ### `instance.changeLocale(locale)`
 
-Switches the active locale. Automatically re-fetches all dictionaries and previously loaded scopes for the new locale, then notifies all consumers (React components re-render via context).
+Switches the active locale. Automatically re-fetches all dictionaries and previously loaded scopes for the new locale, then notifies all consumers. When calls overlap, the last one wins.
 
 ```ts
 await i18n.changeLocale('bg');
 ```
 
-In React, components using `useI18n()` automatically re-render when the locale changes. No manual wiring needed.
+React and Vue components that use `useI18n()` update by themselves when the locale changes.
 
 **Example: Language switcher**
 
 ```tsx
+import { useI18n } from 'vite-bundled-i18n/react';
+import { i18n } from './i18n';
+
 function LanguageSwitcher() {
   const { locale } = useI18n();
-  const i18n = useContext(I18nContext)?.instance;
 
   return (
-    <select value={locale} onChange={(e) => i18n?.changeLocale(e.target.value)}>
+    <select value={locale} onChange={(e) => i18n.changeLocale(e.target.value)}>
       <option value="en">English</option>
       <option value="bg">Български</option>
     </select>
@@ -333,9 +362,22 @@ Dictionary rules support:
 - `include` — key ownership patterns: `shared.*`, `checkout.summary.*`, `shared.ok`, `admin*`
 - `exclude` — remove matching keys after `include` (same pattern syntax). Use to carve out large sub-namespaces you don't need client-side (e.g. `shared.validation.*`)
 - `priority` — higher priority dictionaries claim matching keys first
-- `pinned` — pinned dictionaries remain in memory and are never evicted
+- `pinned` — a label shown in `ownership.json` and the devtools. Whether dictionaries stay in memory depends on [`cache.runtime.pinDictionaries`](#cache), which covers all of them
 
 Dictionary bundles include ALL keys from matching namespaces (minus `exclude`). No tree-shaking by extracted keys — dictionaries are the "preload everything" layer. Only scope bundles are pruned to page-specific keys.
+
+### `extraction.hookSources`
+
+Modules that export your own `useI18n`. The extractor treats a `useI18n` imported from them like the package's, so its scopes count:
+
+```ts
+defineI18nConfig({
+  localesDir: 'locales',
+  extraction: {
+    hookSources: ['@/hooks/use-page-i18n-scope'],
+  },
+})
+```
 
 ### `extraction.keyFields`
 
@@ -438,31 +480,43 @@ const state: 'active' | 'pending' | 'failed' = getState()
 t.dynamic(`status.${state}`)  // resolves correctly at runtime
 ```
 
-### `bundling.strictScopeRegistration`
+### `bundling.strictExtraction`
 
-Audit that flags routes whose entire import graph registers no scope. The emitted `PAGE_SCOPE_MAP[pageId]` would be `[]` and consumers using the [router integration](#page-scope-map) pattern couldn't preload anything — almost always a misconfiguration.
+Checks at build time that extraction found what it should. Runs in `vite build` and the CLI, not in `vite dev`.
+
+| Check | Reports |
+|-------|---------|
+| `scopeRegistration` | A page whose whole import graph registers no `useI18n('<scope>')`. It gets no bundle, and a router can't preload anything for it |
+| `missingKeys` | `t('foo.bar')` for a key that is in no locale file |
+| `unusedKeys` | A key in the locale files that no page uses |
+| `orphanDynamic` | A `bundling.dynamicKeys` entry that matches no page and no dictionary |
 
 ```ts
 defineI18nConfig({
   localesDir: 'locales',
   bundling: {
-    strictScopeRegistration: 'warn',   // default — logs via Vite's logger
-    // 'error' — fails the build
-    // 'off'   — silent
+    // `mode` applies to the checks you leave out.
+    strictExtraction: { mode: 'warn', missingKeys: 'error', unusedKeys: 'off' },
   },
 })
 ```
 
-Both scope-registration patterns pass the audit:
+The levels are `'off'`, `'warn'` and `'error'`, which fails the build. `strictExtraction: 'warn'` is short for the same level everywhere. Without the option, `scopeRegistration` and `orphanDynamic` warn and the other two are off. `orphanDynamic` also keeps warning with `mode: 'off'`, unless you turn it off itself.
+
+Every build writes the findings to `<generatedOutDir>/strict-extraction-report.json` for CI.
+
+A page passes `scopeRegistration` in either of two ways:
 
 - **Pattern A:** the page itself calls `useI18n('<literal>')`.
-- **Pattern B:** the page composes child components that register scopes. Children reading the already-loaded cache via `useI18n()` without args stay valid.
+- **Pattern B:** the page composes child components that register scopes. Children that call `useI18n()` without a scope and read what is already loaded are fine.
 
-The audit only fires when the aggregated scopes across a route's full import graph are empty.
+### `bundling.strictScopeRegistration`
+
+Deprecated since v0.7 in favour of `strictExtraction.scopeRegistration`. It still works when `strictExtraction` isn't set: `'warn'` (default), `'error'` or `'off'`.
 
 ### `bundling.dev.leanBundles`
 
-Tree-shake dev scope-bundle responses to the keys the route's AST extraction found — same shape as the production build.
+Ships only the keys that pages use in dev too, as the production build does.
 
 ```ts
 defineI18nConfig({
@@ -474,15 +528,15 @@ defineI18nConfig({
 })
 ```
 
-Impact on a 50-page admin with 3,000 keys: each dev scope response drops from ~140 kB to ~8 kB. Match prod semantics in dev, keep the dev server snappy on large apps.
+Impact on a 50-page admin with 3,000 keys: each dev scope response drops from ~140 kB to ~8 kB. A key that would be missing in production is missing in dev as well.
 
 Behavior:
 
-- **Lean (default):** the dev middleware consults scope plans built from the same analysis the production build uses. Each response contains only the extracted keys per namespace, plus tree-shaken cross-ns extras when `crossNamespacePacking: true`.
+- **Lean (default):** the dev middleware consults scope plans built from the same analysis the production build uses. In dev there is one bundle per namespace (`_scope/{namespace}.json`), with the keys of every scope in it, plus tree-shaken cross-namespace extras when `crossNamespacePacking: true`.
 - **Unknown scope / `options.pages` not configured / explicit opt-out:** the middleware falls back to full namespaces. Preserves the v0.6.0 behavior as a safety net so debugging unregistered scopes still works.
 - **Opt out permanently:** `bundling.dev.leanBundles: false` — restores v0.6.0 dev behavior (ships full namespaces).
 
-The cache is kept warm by the Vite `transform` hook — source edits refresh the underlying extraction cache, which invalidates the scope-plan cache on the next request.
+The plugin's Vite `transform` hook notices source edits. When an edit changes which keys or scopes a page uses, the scope plans are rebuilt and the browser reloads its translations, so a newly used key appears without a page reload.
 
 **Devtools:** key-usage entries are tagged with the active scope (set automatically by `useI18n(scope)` on every render). The devtools "Missing Translations" panel filters entries to the current scope so navigating between pages doesn't leave stale misses behind. Entries are also tagged with an epoch that bumps on locale change, so switching locales clears the slate. Call `instance.resetKeyUsage()` from host-app navigation hooks for an explicit reset.
 
@@ -564,7 +618,7 @@ This makes it safe to call `loadScope` from inside your router's async resolve h
 
 ### Extraction cache (`cache`)
 
-AST analysis is expensive on large codebases. The plugin persists per-file extraction results to `.i18n/cache/extraction-v1.json` and skips parsing any file whose `mtime` + `size` hasn't changed since the last run. On warm dev starts the entire walk reduces to a handful of `stat` calls — typically 10–50 ms regardless of project size.
+AST analysis is expensive on large codebases. The plugin persists per-file extraction results to `.i18n/cache/extraction-v3.json` (`extraction-v3.dev.json` for `vite dev`, which starts from the build's cache) and skips parsing any file whose `mtime` + `size` hasn't changed since the last run. When nothing changed, the walk only has to look at each file's `mtime` and `size`: on a project with 200 pages and 600 components that takes 0.2 s instead of 1.4 s.
 
 The cache is on by default. The behavior is identical to v0.4.0 when the cache is disabled, so you never lose correctness, only speed.
 
@@ -619,17 +673,7 @@ npx vite-bundled-i18n build --no-cache
 npx vite-bundled-i18n analyze --clear-cache
 ```
 
-### Skill Installer
-
-The published package includes a Codex skill for consumer app setup, best practices, API notes, and troubleshooting:
-
-```bash
-npx vite-bundled-i18n install-skill
-```
-
-Default destination is `.agents/skills/vite-bundled-i18n` under the current project. Use `--global` to install into `${CODEX_HOME:-~/.codex}/skills`, `--target <skills-dir>` for a custom skills directory, and `--force` to replace an existing copy.
-
-**Dev-mode HMR integration.** During `vite dev` the plugin registers a `transform` hook that piggybacks on Vite's own parse pipeline. When Vite transforms a source file (cold load or HMR), the cache entry for that file is refreshed in-place. No extra AST parse — we reuse Vite's tokenization.
+**Dev-mode HMR integration.** During `vite dev` the plugin registers a `transform` hook to notice edited files. When Vite transforms a source file, the plugin compares the file on disk with its cache entry and parses it again only if it changed. The cache is saved at startup and shortly after edits, so stopping the server with Ctrl+C loses nothing.
 
 **CI builds.** The cache is on by default in CI too. If your runner persists `.i18n/cache/` between builds (most monorepo tools do), `vite build` becomes near-instant when nothing changed. If the directory is ephemeral, the cache is simply empty and the behavior matches v0.4.0.
 
@@ -707,6 +751,8 @@ const { t, translations, ready } = useI18n('products.show')
 `ready` matters when a requested scope still needs to load.
 It reflects both provider dictionary readiness and the requested scope state.
 
+When translations load or change, a component re-renders only if a text it shows is different now, or if `ready` or `locale` changed.
+
 ### `<I18nBoundary>`
 
 Boundary component that handles scope loading. Children only render once translations are ready, avoiding rules-of-hooks violations from early returns.
@@ -773,41 +819,59 @@ Convenience helper for non-React apps.
 
 Options:
 
-- `serverResources`
-- `scope`
-- `setGlobal`
+- `scope` — a scope to load before the promise resolves
+- `serverResources` — translations from the server, by namespace. Dictionaries are not fetched then
+- `serverScopes`, `serverDictionaries` — what `serverResources` contains, so it isn't loaded again
+- `setGlobal` — register the instance for the global `t()`. Default `true`
+- `devtools` — show the devtools drawer in dev. Default `false`
 
-It creates the instance, optionally registers it globally, loads dictionaries,
-applies server resources, and can preload one scope.
+It creates the instance, loads the dictionaries and the scope, and returns the instance.
 
 ## Instance Methods
 
-Main instance methods:
+Translating:
 
 - `translate(locale, key, params?, fallback?)`
-- `tryTranslate(locale, key, params?)`
+- `tryTranslate(locale, key, params?)` — `undefined` when the key is missing
 - `hasKey(locale, key)`
-- `loadNamespaces(locale, namespaces)`
+
+Loading:
+
+- `loadScope(locale, scope, options?)`
 - `loadDictionary(locale, name)`
 - `loadAllDictionaries(locale)`
-- `loadScope(locale, scope)`
-- `addResources(locale, namespace, data)`
-- `isNamespaceLoaded(locale, namespace)`
-- `isScopeLoaded(locale, scope)`
-- `getCacheStats()`
-- `unloadLocale(locale)`
-- `unloadNamespace(locale, namespace)`
-- `evictUnused()`
-- `getDictionaryNamespaces()`
-- `getDictionaryNames()`
+- `loadNamespaces(locale, namespaces)`
+- `addResources(locale, namespace, data)` — adds translations you already have
+- `markScopeLoaded(locale, scope)`, `markDictionaryLoaded(locale, name)` — tell the instance that `addResources` covered them
+- `gate` — the [readiness gate](#createreadinessgate--instancegate)
+
+Locale and changes:
+
 - `getLocale()`
 - `changeLocale(locale)`
-- `onLocaleChange(callback)`
-- `getKeyUsage()`
+- `onLocaleChange(callback)`, `onResourcesChange(callback)` — both return a function that stops listening
+
+What is loaded:
+
+- `isNamespaceLoaded(locale, namespace)`, `isScopeLoaded(locale, scope)`
+- `getLoadedNamespaces(locale)`, `getLoadedScopes(locale)`, `getLoadedDictionaries(locale)`
 - `getResource(locale, namespace)`
-- `getResidentKeyCount(locale)` — returns the total number of translation keys currently held in memory for the given locale across all loaded namespaces
+- `getDictionaryNames()`, `getDictionaryNamespaces()`
+- `getResidentKeyCount(locale)` — number of translation keys in memory for a locale
+- `getCacheStats()`
+
+Freeing memory:
+
+- `unloadLocale(locale)`
+- `unloadNamespace(locale, namespace)`
+- `evictUnused()` — applies the [cache limits](#cache) now
+
+Diagnostics. These record nothing in production:
+
+- `getKeyUsage()`, `getKeyUsageEpoch()`, `resetKeyUsage()`
 - `addLoadingScope(scope)` — marks a scope as loading (suppresses warnings for its namespace). Idempotent, render-safe.
 - `removeLoadingScope(scope)` — removes a scope from the loading set. Call in cleanup.
+- `setActiveScope(scope)` — the scope that key usage is recorded under
 
 ## Vite Plugin
 
@@ -824,7 +888,8 @@ Unified dev + build plugin.
 Dev:
 
 - serves `__i18n/{locale}/_dict/{name}.json` and `__i18n/{locale}/_scope/{namespace}.json` via Vite middleware
-- emits `vite-bundled-i18n:resources-updated` HMR events when locale files change
+- emits `vite-bundled-i18n:resources-updated` HMR events when locale files change, or when an edit makes a page use other keys. The runtime reloads its translations in the background and swaps them in at once
+- keeps serving the last valid version of a locale file that has a syntax error, and names the file in the terminal
 - skips compiled auto-mode in dev so the runtime does not probe `compiled/manifest.js`
 - route diagnostics are computed lazily on demand (only when devtools requests them)
 
@@ -840,15 +905,41 @@ Plugin options:
 | `assetsDir` | `string` | `'__i18n'` | Output assets directory name |
 | `emitTypes` | `boolean` | `true` | Generate TypeScript types |
 | `emitReports` | `boolean` | `true` | Generate analysis reports |
-| `emitCompiled` | `boolean` | `true` | Generate compiled JS modules |
+| `emitCompiled` | `boolean` | `true` | Generate compiled JS modules. Follows `compiled.enabled: false` in the shared config unless set here |
+| `prettyBundles` | `boolean` | `true` | Indent the JSON bundles. `false` makes them roughly 20–30% smaller (about 10% after gzip) |
+| `pageIdentifier` | `(path) => string` | strips `src/pages/` and suffixes | Page ids in the [page scope map](#page-scope-map) |
+| `cache` | `boolean \| object` | `true` | [Extraction cache](#extraction-cache-cache) |
+| `extractionScope` | `'global' \| 'scoped'` | `'global'` | `'scoped'` only reads keys from files that use `useI18n()` |
 | `dev.emitPublicAssets` | `boolean` | `false` | Write translation bundles to `public/__i18n/` |
-| `dev.devBar` | `boolean` | `true` | Show devtools toggle and drawer in dev mode |
+| `dev.devBar` | `boolean` | `true` | Allow the [devtools drawer](#devtools) in dev mode |
 
 ### `i18nDevPlugin(sharedConfig, options?)`
 
 Dev-only plugin.
 
 By default, all translation bundles are served via Vite middleware. If your setup requires static files in the public directory (e.g. Laravel sidecar), pass `emitPublicAssets: true` in options. These emitted dev assets are temporary and should be ignored in app-level `.gitignore` (`public/__i18n/`).
+
+### Devtools
+
+A drawer with the keys, bundles and missing translations of the current page. It has to be mounted once:
+
+```tsx
+// React, anywhere inside <I18nProvider>
+import { DevToolbar } from 'vite-bundled-i18n/react'
+
+<DevToolbar />
+```
+
+```ts
+// Vue and everything else. The condition and `import()` keep the drawer's code
+// (about 6 kB after gzip) out of production bundles.
+if (import.meta.env.DEV) {
+  const { mountI18nDevtools } = await import('vite-bundled-i18n')
+  mountI18nDevtools(i18n)
+}
+```
+
+Neither shows anything in production, and `<DevToolbar />` leaves its code out by itself. `dev: { devBar: false }` in the plugin options turns the drawer off in dev too.
 
 ### `I18nDevtoolsOptions`
 
@@ -870,6 +961,8 @@ Build-only plugin.
 
 Programmatic build entry for advanced tooling/tests.
 
+It finds the same components as `vite build`: import aliases come from `tsconfig` `paths` and from the `vite.config.*` in `rootDir`, or in the current directory if that config's `root` option points to `rootDir`. Vite loads that config in a separate process, which adds a few tenths of a second. If it can't be loaded, the reason is printed and the build goes on with `tsconfig` alone.
+
 This writes:
 
 - `__i18n/...` JSON assets
@@ -887,6 +980,7 @@ Generated reports:
 - `stats.json`
 - `overlap.json`
 - `ownership.json`
+- `strict-extraction-report.json` ([`bundling.strictExtraction`](#bundlingstrictextraction))
 
 `ownership.json` contains:
 
@@ -894,6 +988,56 @@ Generated reports:
 - actual owned keys per dictionary
 - collision data where multiple dictionaries match the same key
 - unowned keys
+
+## CLI
+
+```bash
+npx vite-bundled-i18n <command> [options]
+```
+
+| Command | Does |
+|---------|------|
+| `analyze` | Prints the keys each page uses |
+| `generate` | Writes bundles, `scope-map.json` and types |
+| `compile` | Writes compiled modules |
+| `report` | Writes the [reports](#reports) |
+| `build` | All of the above |
+| `clean` | Removes `.i18n/` |
+| `rebuild` | `clean`, then `build` |
+| `install-skill` | Copies the [agent skill](#skill-installer) into a project |
+
+| Option | For | Description |
+|--------|-----|-------------|
+| `--config <path>` | all that read the project | Default `i18n.config.json` |
+| `--no-cache`, `--clear-cache` | all that read the project | Ignore or empty the [extraction cache](#extraction-cache-cache) |
+| `--extra-path <path>` | `clean`, `rebuild` | Another folder to remove. Repeatable |
+| `--allow-outside-root` | `clean`, `rebuild` | Allow `--extra-path` outside the project |
+| `--target <dir>`, `--global`, `--force` | `install-skill` | See below |
+
+The config file holds the shared config and the plugin options in one flat JSON object:
+
+```json
+{
+  "pages": ["src/pages/**/*.tsx"],
+  "localesDir": "locales",
+  "locales": ["en", "bg"],
+  "defaultLocale": "en",
+  "outDir": ".i18n",
+  "dictionaries": { "global": { "include": ["shared.*"] } }
+}
+```
+
+`hookSources`, `keyFields`, `crossNamespacePacking`, `dynamicKeys` and `strictExtraction` go at the top level as well. Import aliases are read from the project's Vite config.
+
+### Skill Installer
+
+The published package includes a Codex skill for consumer app setup, best practices, API notes, and troubleshooting:
+
+```bash
+npx vite-bundled-i18n install-skill
+```
+
+Default destination is `.agents/skills/vite-bundled-i18n` under the current project. Use `--global` to install into `${CODEX_HOME:-~/.codex}/skills`, `--target <skills-dir>` for a custom skills directory, and `--force` to replace an existing copy.
 
 ## Server Entry
 
@@ -906,7 +1050,7 @@ Creates an instance, loads dictionaries and optional scope, and returns everythi
 Returns:
 
 - `translations` — translator object for rendering
-- `scriptTag` — `<script>` tag string that sets `window.__I18N_RESOURCES__` for client auto-hydration
+- `scriptTag` — `<script>` tag string with the loaded translations, for client auto-hydration
 - `instance` — the i18n instance (advanced use)
 
 ```ts
@@ -915,7 +1059,20 @@ const html = renderToString(<App translations={translations} />)
 // Inject scriptTag into HTML <head> or <body>
 ```
 
-The React `I18nProvider` and Vue `createI18nPlugin` automatically detect and consume `window.__I18N_RESOURCES__` on the client — no manual wiring needed.
+The React `I18nProvider` and Vue `createI18nPlugin` automatically find and use this data on the client — no manual wiring needed.
+
+`scriptTag` holds JSON (`type="application/json"`) and no code, so it works under a strict Content Security Policy without a nonce. Importing the package in the browser puts the data on `window.__I18N_RESOURCES__`. An app without React or Vue can pass it on:
+
+```ts
+import { initI18n } from 'vite-bundled-i18n/vanilla'
+
+const server = (window as any).__I18N_RESOURCES__
+await initI18n(config, {
+  serverResources: server?.resources,
+  serverScopes: server?.scopes,
+  serverDictionaries: server?.dictionaries,
+})
+```
 
 ## Generated Types
 

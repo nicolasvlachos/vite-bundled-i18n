@@ -106,7 +106,7 @@ export function I18nTestProvider(props: {
 }): ReactElement {
   return createElement(
     I18nContext.Provider,
-    { value: { instance: props.instance, version: 0, dictsReady: true } },
+    { value: { instance: props.instance, dictsReady: true } },
     props.children,
   );
 }

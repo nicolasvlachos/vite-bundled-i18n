@@ -40,24 +40,24 @@ describe('DevToolbar', () => {
     document.body.innerHTML = '';
   });
 
-  it('renders the toggle button', () => {
+  it('renders the toggle button', async () => {
     render(
       <I18nProvider instance={instance}>
         <TestApp />
       </I18nProvider>,
     );
-    const btn = screen.getByTestId('i18n-toolbar-toggle');
+    const btn = await screen.findByTestId('i18n-toolbar-toggle');
     expect(btn).toBeDefined();
   });
 
-  it('shows key usage when expanded', () => {
+  it('shows key usage when expanded', async () => {
     render(
       <I18nProvider instance={instance}>
         <TestApp />
       </I18nProvider>,
     );
 
-    const btn = screen.getByTestId('i18n-toolbar-toggle');
+    const btn = await screen.findByTestId('i18n-toolbar-toggle');
     fireEvent.click(btn);
 
     return waitFor(() => {
@@ -74,7 +74,7 @@ describe('DevToolbar', () => {
       </I18nProvider>,
     );
 
-    fireEvent.click(screen.getByTestId('i18n-toolbar-toggle'));
+    fireEvent.click(await screen.findByTestId('i18n-toolbar-toggle'));
     await waitFor(() => {
       expect(screen.getByTestId('i18n-toolbar-panel').textContent).toContain('en');
     });
@@ -87,7 +87,7 @@ describe('DevToolbar', () => {
       </I18nProvider>,
     );
 
-    fireEvent.click(screen.getByTestId('i18n-toolbar-toggle'));
+    fireEvent.click(await screen.findByTestId('i18n-toolbar-toggle'));
     const panel = await screen.findByTestId('i18n-toolbar-panel');
     expect(panel.textContent).toContain('missing.key');
     expect(panel.textContent).toContain('Missing');
@@ -100,19 +100,19 @@ describe('DevToolbar', () => {
       </I18nProvider>,
     );
 
-    fireEvent.click(screen.getByTestId('i18n-toolbar-toggle'));
+    fireEvent.click(await screen.findByTestId('i18n-toolbar-toggle'));
     const panel = await screen.findByTestId('i18n-toolbar-panel');
     expect(panel.textContent).toContain('Primary');
   });
 
-  it('displays key count on the toggle button', () => {
+  it('displays key count on the toggle button', async () => {
     render(
       <I18nProvider instance={instance}>
         <TestApp />
       </I18nProvider>,
     );
 
-    const btn = screen.getByTestId('i18n-toolbar-toggle');
+    const btn = await screen.findByTestId('i18n-toolbar-toggle');
     // Should show the number of unique keys
     expect(btn.textContent).toMatch(/\d+/);
   });
@@ -124,7 +124,7 @@ describe('DevToolbar', () => {
       </I18nProvider>,
     );
 
-    const btn = screen.getByTestId('i18n-toolbar-toggle');
+    const btn = await screen.findByTestId('i18n-toolbar-toggle');
 
     // Initially no panel
     expect(screen.queryByTestId('i18n-toolbar-panel')).toBeNull();

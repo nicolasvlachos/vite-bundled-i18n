@@ -43,6 +43,7 @@ function createMockCache(): CacheManager {
     onResourcesChange: vi.fn().mockReturnValue(() => {}),
     suppressEvents: vi.fn(),
     resumeEvents: vi.fn(),
+    notifyResourcesChange: vi.fn(),
     getStore: vi.fn() as CacheManager['getStore'],
   };
 }
@@ -110,48 +111,39 @@ describe('createLocaleManager', () => {
     expect(manager.getLocale()).toBe('de');
   });
 
-  // 5. reloadResources unloads and reloads dictionaries and scopes
-  it('reloadResources unloads locale then reloads dictionaries and scopes', async () => {
-    vi.mocked(cache.getLoadedDictionaries).mockReturnValue(['core', 'admin']);
-    vi.mocked(cache.getLoadedScopes).mockReturnValue(['products']);
+  it('ends on the locale requested last when switches overlap', async () => {
+    const pending = new Map<string, () => void>();
+    vi.mocked(loader.loadAllDictionaries).mockImplementation(
+      (locale) => new Promise<void>((resolve) => { pending.set(locale, resolve); }),
+    );
+    const listener = vi.fn();
+    manager.onLocaleChange(listener);
 
-    await manager.reloadResources('en');
+    const toFrench = manager.changeLocale('fr');
+    const toGerman = manager.changeLocale('de');
+    pending.get('de')!();
+    await toGerman;
+    pending.get('fr')!();
+    await toFrench;
 
-    // Should suppress events, unload, reload, then resume
-    expect(cache.suppressEvents).toHaveBeenCalledTimes(1);
-    expect(cache.unloadLocale).toHaveBeenCalledWith('en');
-
-    // Dictionaries reloaded sequentially
-    expect(loader.loadDictionary).toHaveBeenCalledWith('en', 'core');
-    expect(loader.loadDictionary).toHaveBeenCalledWith('en', 'admin');
-
-    // Scopes reloaded
-    expect(loader.loadScope).toHaveBeenCalledWith('en', 'products');
-
-    expect(cache.resumeEvents).toHaveBeenCalledTimes(1);
+    expect(manager.getLocale()).toBe('de');
+    expect(listener.mock.calls).toEqual([['de']]);
   });
 
-  // Edge: reloadResources is a no-op when nothing is loaded
-  it('reloadResources is a no-op when no resources are loaded', async () => {
-    vi.mocked(cache.getLoadedDictionaries).mockReturnValue([]);
-    vi.mocked(cache.getLoadedScopes).mockReturnValue([]);
+  it('cancels a pending switch when the active locale is requested again', async () => {
+    let finish!: () => void;
+    vi.mocked(loader.loadAllDictionaries).mockImplementation(
+      () => new Promise<void>((resolve) => { finish = resolve; }),
+    );
+    const listener = vi.fn();
+    manager.onLocaleChange(listener);
 
-    await manager.reloadResources('en');
+    const toFrench = manager.changeLocale('fr');
+    await manager.changeLocale('en');
+    finish();
+    await toFrench;
 
-    expect(cache.suppressEvents).not.toHaveBeenCalled();
-    expect(cache.unloadLocale).not.toHaveBeenCalled();
-    expect(cache.resumeEvents).not.toHaveBeenCalled();
-  });
-
-  // Edge: resumeEvents is called even if reload throws
-  it('resumeEvents is called even when reload throws', async () => {
-    vi.mocked(cache.getLoadedDictionaries).mockReturnValue(['core']);
-    vi.mocked(cache.getLoadedScopes).mockReturnValue([]);
-    vi.mocked(loader.loadDictionary).mockRejectedValueOnce(new Error('fail'));
-
-    await expect(manager.reloadResources('en')).rejects.toThrow('fail');
-
-    expect(cache.suppressEvents).toHaveBeenCalledTimes(1);
-    expect(cache.resumeEvents).toHaveBeenCalledTimes(1);
+    expect(manager.getLocale()).toBe('en');
+    expect(listener).not.toHaveBeenCalled();
   });
 });

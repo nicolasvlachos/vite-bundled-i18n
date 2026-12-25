@@ -17,6 +17,7 @@ function makeEntry(overrides?: Partial<CacheFileEntry>): CacheFileEntry {
     mtime: 1_000,
     size: 100,
     imports: ['./foo'],
+    dynamicImports: [],
     keys: [{ key: 'shared.ok', dynamic: false, line: 1, column: 0 }],
     scopes: ['shared'],
     ...overrides,

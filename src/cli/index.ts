@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { analyze, generate, compile, report, build, clean, rebuild, installSkill } from './commands';
 import type { CliConfig, CleanOptions } from './commands';
+import { loadViteAliases } from '../plugin/vite-aliases';
 
 const COMMANDS = ['analyze', 'generate', 'compile', 'report', 'build', 'clean', 'rebuild', 'install-skill'] as const;
 type Command = (typeof COMMANDS)[number];
@@ -167,6 +168,8 @@ if (clearCache) {
   // the central resolver is the single source of truth.
   process.env.VITE_I18N_CLEAR_CACHE = '1';
 }
+
+config.viteAliases = loadViteAliases(config.rootDir ?? '.');
 
 if (command === 'rebuild') {
   rebuild(config, { extraPaths, allowOutsideRoot });

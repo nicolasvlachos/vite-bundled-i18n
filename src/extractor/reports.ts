@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ProjectAnalysis } from './walker-types';
+import type { ExtractedKey } from './types';
+import type { ProjectAnalysis, RouteAnalysis } from './walker-types';
 import { flattenKeys } from './bundle-generator';
 import type { LocaleStore } from './locale-store';
+import { createDynamicKeyMatcher } from './template-keys';
 import type { DictionaryConfig } from '../core/types';
 import {
   keyMatchesPattern,
@@ -82,6 +84,28 @@ export interface MissingKeyEntry {
   line: number;
 }
 
+/** Look up the files of every route that uses a key on the same line. */
+function indexKeyUsers(analysis: ProjectAnalysis): (key: ExtractedKey) => string[] {
+  const idOf = (key: ExtractedKey) => `${key.line}:${key.key}`;
+  const routesByKey = new Map<string, Set<RouteAnalysis>>();
+  for (const route of analysis.routes) {
+    for (const key of route.keys) {
+      const id = idOf(key);
+      const routes = routesByKey.get(id);
+      if (routes) routes.add(route);
+      else routesByKey.set(id, new Set([route]));
+    }
+  }
+
+  return (key) => {
+    const files = new Set<string>();
+    for (const route of routesByKey.get(idOf(key)) ?? []) {
+      for (const file of route.files) files.add(file);
+    }
+    return [...files];
+  };
+}
+
 /**
  * Generate the missing-keys report: keys used in code that don't exist in
  * translation files.
@@ -91,10 +115,15 @@ export function generateMissing(
   availableKeys: Map<string, string[]>,
 ): { summary?: { total: number; hint: string }; keys: MissingKeyEntry[] } {
   const missing: MissingKeyEntry[] = [];
+  const available = new Map(
+    Array.from(availableKeys, ([namespace, keyPaths]) => [namespace, new Set(keyPaths)]),
+  );
+  let findUsers: ((key: ExtractedKey) => string[]) | undefined;
 
   for (const key of analysis.allKeys) {
-    // Skip dynamic keys — they can't be checked statically.
-    if (key.dynamic) continue;
+    // Skip dynamic keys — they can't be checked statically — and keys the
+    // code only looks up when they exist (`has`, `tryGet`).
+    if (key.dynamic || key.optional) continue;
 
     const dotIndex = key.key.indexOf('.');
     if (dotIndex === -1) continue;
@@ -102,23 +131,9 @@ export function generateMissing(
     const namespace = key.key.substring(0, dotIndex);
     const subKey = key.key.substring(dotIndex + 1);
 
-    const namespacePaths = availableKeys.get(namespace);
-    if (!namespacePaths || !namespacePaths.includes(subKey)) {
-      // Collect all files where this key appears across routes.
-      const usedIn: string[] = [];
-      for (const route of analysis.routes) {
-        for (const rk of route.keys) {
-          if (rk.key === key.key && rk.line === key.line) {
-            for (const file of route.files) {
-              if (!usedIn.includes(file)) {
-                usedIn.push(file);
-              }
-            }
-          }
-        }
-      }
-
-      missing.push({ key: key.key, usedIn, line: key.line });
+    if (!available.get(namespace)?.has(subKey)) {
+      findUsers ??= indexKeyUsers(analysis);
+      missing.push({ key: key.key, usedIn: findUsers(key), line: key.line });
     }
   }
 
@@ -153,8 +168,15 @@ export function generateUnused(
 ): { keys: UnusedKeyEntry[] } {
   const unused: UnusedKeyEntry[] = [];
 
-  // Build a set of all fully-qualified keys used across all routes.
+  // Build a set of all fully-qualified keys used across all routes,
+  // including the ones a template key can produce.
   const usedKeys = new Set<string>(analysis.allKeys.map((k) => k.key));
+  const matchDynamicKey = createDynamicKeyMatcher(
+    (namespace) => (availableKeys.get(namespace) ?? []).map((keyPath) => `${namespace}.${keyPath}`),
+  );
+  for (const key of analysis.allKeys) {
+    for (const match of matchDynamicKey(key)) usedKeys.add(match);
+  }
 
   for (const [namespace, keyPaths] of availableKeys) {
     for (const keyPath of keyPaths) {
@@ -307,18 +329,21 @@ export function generateOverlapAnalysis(
 
 /**
  * Generate the stats report: summary counts.
+ *
+ * @param reports - The missing and unused reports, when they already exist.
  */
 export function generateStats(
   analysis: ProjectAnalysis,
   availableKeys: Map<string, string[]>,
+  reports?: { missing: { keys: unknown[] }; unused: { keys: unknown[] } },
 ): object {
   const totalKeysInFiles = Array.from(availableKeys.values()).reduce(
     (sum, paths) => sum + paths.length,
     0,
   );
 
-  const missingResult = generateMissing(analysis, availableKeys);
-  const unusedResult = generateUnused(analysis, availableKeys);
+  const missingResult = reports?.missing ?? generateMissing(analysis, availableKeys);
+  const unusedResult = reports?.unused ?? generateUnused(analysis, availableKeys);
 
   const perRoute: RouteStats[] = analysis.routes.map((route) => ({
     routeId: route.routeId,
@@ -403,7 +428,7 @@ export function generateReports(
   const manifest = generateManifest(analysis);
   const missing = generateMissing(analysis, availableKeys);
   const unused = generateUnused(analysis, availableKeys);
-  const stats = generateStats(analysis, availableKeys);
+  const stats = generateStats(analysis, availableKeys, { missing, unused });
   const overlap = generateOverlapAnalysis(analysis);
   const ownership = generateDictionaryOwnershipReport(availableKeys, dictionaries);
 

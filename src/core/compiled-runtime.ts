@@ -172,10 +172,24 @@ export function compiledTranslateFromMap(
 }
 
 /**
- * Dynamically imports a compiled manifest module from a URL.
+ * The complete URL of a path that is relative to the page.
  *
- * Uses `new Function` to perform a true dynamic `import()` that bypasses
- * bundler static analysis, allowing the URL to be resolved at runtime.
+ * `import()` resolves relative URLs against the importing script, while the
+ * JSON bundles are fetched relative to the page. A complete URL also keeps
+ * Vite's dev server from adding `?import`, which it can't serve for files in
+ * `public`.
+ */
+function resolveManifestUrl(url: string): string {
+  return typeof document === 'undefined' ? url : new URL(url, document.baseURI).href;
+}
+
+/**
+ * Imports the compiled manifest from the URL it is served at.
+ *
+ * A plain `import()`, so it works under a Content Security Policy without
+ * `'unsafe-eval'`. The bundler has to leave it alone: the manifest is written
+ * after the app is bundled. The build plugin looks for this call to keep
+ * Vite's preload helper out of it, see `src/plugin/plain-import.ts`.
  *
  * @param url - The URL of the compiled manifest module.
  * @returns The loaded manifest containing scope and dictionary loaders.
@@ -183,9 +197,7 @@ export function compiledTranslateFromMap(
 export async function loadCompiledManifest(
   url: string,
 ): Promise<CompiledManifestModule> {
-  const dynamicImport = new Function('u', 'return import(u)') as (
-    specifier: string,
-  ) => Promise<CompiledManifestModule>;
-  return dynamicImport(url);
+  // The comment must stay inside the call in the published file. Assigning
+  // the URL to a constant first makes our own build drop it.
+  return import(/* @vite-ignore */ resolveManifestUrl(url)) as Promise<CompiledManifestModule>;
 }
-

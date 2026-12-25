@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Plugin, ResolvedConfig } from 'vite';
+import type { Plugin, ResolvedConfig, ViteDevServer } from 'vite';
 import { flattenKeys, pruneNamespace } from '../extractor/bundle-generator';
 import {
   keyMatchesPattern,
@@ -17,21 +17,18 @@ import {
   runtimePathFromTypesPath,
 } from '../extractor/type-generator';
 import type { I18nSharedConfig } from '../core/config';
-import { I18N_DEV_UPDATE_EVENT } from '../core/runtime-env';
+import { I18N_DEV_UPDATE_EVENT, type I18nDevUpdatePayload } from '../core/runtime-env';
+import { createDevAnalysis, type DevAnalysis } from './devAnalysis';
 import { buildDevDiagnostics } from './devDiagnostics';
-import { resolveImport, walkAll } from '../extractor/walker';
-import { buildScopePlans, inferScopeNamespace } from '../extractor/scope-bundles';
-import type { ProjectAnalysis } from '../extractor/walker-types';
 import {
-  createExtractionCache,
-  computeConfigHash,
-  type ExtractionCache,
-} from '../extractor/extraction-cache';
-import { resolveCacheConfig, type CacheOptionInput } from '../extractor/cache-config';
-import { extractKeys } from '../extractor/extract';
-import { PLUGIN_VERSION } from './version';
+  buildScopePlans,
+  inferScopeNamespace,
+  type ScopeBundlePlan,
+} from '../extractor/scope-bundles';
+import type { CacheOptionInput } from '../extractor/cache-config';
+import { flattenNamespaceInto } from '../extractor/locale-store';
+import { collectUsedKeys } from '../extractor/template-keys';
 import { buildScopeMap, type PageIdentifierFn } from '../extractor/scope-map';
-import { applyDynamicKeys } from '../extractor/dynamic-keys';
 
 /**
  * Configuration for the i18n dev plugin.
@@ -122,6 +119,9 @@ export interface I18nDevPluginOptions {
 
 const DEV_EMITTED_FILES_MANIFEST = '.vite-bundled-i18n-dev-files.json';
 
+/** Groups the modules Vite processes for one edit into a single refresh. */
+const SOURCE_REFRESH_DELAY_MS = 20;
+
 /**
  * One parsed locale file, cached by the dev plugin instance. `mtimeMs` and
  * `size` re-validate the entry against disk on every use, so a write the
@@ -178,16 +178,6 @@ function ruleMayIncludeNamespace(include: readonly string[], namespace: string):
   });
 }
 
-/** Wrap a function so it only runs once, even if invoked from multiple exit hooks. */
-function onceFactory(fn: () => void): () => void {
-  let called = false;
-  return () => {
-    if (called) return;
-    called = true;
-    try { fn(); } catch { /* swallow — best-effort on shutdown */ }
-  };
-}
-
 /**
  * Fast rejection filter for the transform hook. Vite calls `transform` for
  * every module it processes, including virtual ids, assets, and deps from
@@ -209,9 +199,14 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
   let publicAssetsDir: string | undefined;
   let typesOutPath = '';
   let logger: ResolvedConfig['logger'] | undefined;
+  /** Unreadable locale files and the mtime they were reported for. */
+  const reportedFiles = new Map<string, number>();
   let warnedAboutMissingPublicDir = false;
-  let extractionCache: ExtractionCache | undefined;
-  let persistCacheOnce: (() => void) | undefined;
+  let project: DevAnalysis | undefined;
+  let devServer: ViteDevServer | undefined;
+  /** {@link DevAnalysis.signature} the browser's translations are based on. */
+  let publishedSignature: string | undefined;
+  let sourceRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingAddRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingAddRefresh:
     | {
@@ -260,12 +255,7 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
   // payload. Used by `buildScopeBundle` to tree-shake dev responses —
   // same plans the production build uses. Empty list when `options.pages`
   // isn't configured (dev plugin standalone, no analysis available).
-  let cachedScopePlans: import('../extractor/scope-bundles').ScopeBundlePlan[] | undefined;
-
-  // Cached walked analysis. Single source of truth for scope plans,
-  // ownership, and the legacy `sharedNamespaces` heuristic used when the
-  // project doesn't configure named dictionaries.
-  let cachedAnalysis: ProjectAnalysis | undefined;
+  let cachedScopePlans: ScopeBundlePlan[] | undefined;
 
   // Dictionary ownership cache derived from the same analysis as the scope
   // plans. Used by `buildScopeBundle` to skip keys that a dictionary already
@@ -305,8 +295,10 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
 
   /**
    * Cached parse of `{locales}/{locale}/{namespace}.json`. Re-reads only when
-   * the file's mtime or size changed. Returns undefined for a missing or
-   * malformed file (not cached, so a fix is picked up on the next read).
+   * the file's mtime or size changed. Returns undefined for a missing file.
+   *
+   * A file with a syntax error is reported and answered with its last valid
+   * version: half-finished JSON shouldn't turn the page into raw keys.
    */
   function readNamespaceEntry(
     locale: string,
@@ -340,9 +332,16 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
       };
       namespaceFileCache.set(filePath, entry);
       return entry;
-    } catch {
-      namespaceFileCache.delete(filePath);
-      return undefined;
+    } catch (error) {
+      if (reportedFiles.get(filePath) !== stat.mtimeMs) {
+        reportedFiles.set(filePath, stat.mtimeMs);
+        logger?.warn(
+          `[vite-bundled-i18n] Could not read ${path.relative(projectRoot, filePath)}: `
+          + `${error instanceof Error ? error.message : String(error)}. `
+          + (cached ? 'Using its last valid version.' : 'Its translations are missing until this is fixed.'),
+        );
+      }
+      return cached;
     }
   }
 
@@ -395,26 +394,28 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
   function getDiagnosticsPayload() {
     if (!cachedDiagnostics) {
       cachedDiagnostics = buildDevDiagnostics({
-        rootDir: projectRoot,
-        pages: options?.pages,
+        analysis: project?.walked(),
         defaultLocale,
-        localesDir: config.localesDir,
-        extractionScope: options?.extractionScope ?? 'global',
+        localesDir: resolveLocalesPath(),
         sharedConfig: config,
-        cache: extractionCache,
       });
     }
     return cachedDiagnostics;
   }
 
-  function invalidateDiagnosticsCache(): void {
+  /** Drop what depends on both the analysis and the contents of locale files. */
+  function invalidateScopePlans(): void {
     cachedDiagnostics = undefined;
     cachedExtrasByScope = undefined;
     cachedExtrasByNamespace = undefined;
-    cachedScopeMap = undefined;
     cachedScopePlans = undefined;
-    cachedAnalysis = undefined;
     cachedOwnership = undefined;
+  }
+
+  /** Drop everything derived from the project analysis. */
+  function invalidateDerivedCaches(): void {
+    invalidateScopePlans();
+    cachedScopeMap = undefined;
   }
 
   /**
@@ -462,44 +463,26 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
    * locale-file changes and the Vite transform hook on source edits), so
    * plans stay in sync with the extraction state.
    */
-  function getScopePlansCached(): import('../extractor/scope-bundles').ScopeBundlePlan[] {
-    if (cachedScopePlans) return cachedScopePlans;
-    cachedScopePlans = [];
-    if (!options?.pages || options.pages.length === 0) return cachedScopePlans;
-
-    try {
-      const analysis = walkAll({
-        pages: options.pages,
-        rootDir: projectRoot,
-        localesDir: resolveLocalesPath(),
-        defaultLocale,
-        extractionScope: options?.extractionScope ?? 'global',
-        hookSources: config.extraction?.hookSources,
-        keyFields: config.extraction?.keyFields,
-        cache: extractionCache,
-      });
-      if (config.bundling?.dynamicKeys && config.bundling.dynamicKeys.length > 0) {
-        applyDynamicKeys(analysis, {
-          dynamicKeys: config.bundling.dynamicKeys,
-          dictionaries: config.dictionaries,
-          crossNamespacePacking: config.bundling.crossNamespacePacking,
-        });
-      }
-      const availableKeys = new Set<string>();
-      for (const route of analysis.routes) {
-        for (const key of route.keys) {
-          if (!key.dynamic) availableKeys.add(key.key);
-        }
-      }
-      cachedScopePlans = buildScopePlans(analysis, availableKeys, {
-        crossNamespacePacking: config.bundling?.crossNamespacePacking,
-      });
-      cachedAnalysis = analysis;
-    } catch {
-      cachedScopePlans = [];
-      cachedAnalysis = undefined;
+  function getScopePlansCached(): ScopeBundlePlan[] {
+    if (!cachedScopePlans) {
+      const analysis = project?.current();
+      cachedScopePlans = analysis
+        ? buildScopePlans(analysis, collectUsedKeys(analysis, localeKeysOf), {
+          crossNamespacePacking: config.bundling?.crossNamespacePacking,
+        })
+        : [];
     }
     return cachedScopePlans;
+  }
+
+  /** Fully qualified keys any locale has in a namespace, for template keys. */
+  function localeKeysOf(namespace: string): Iterable<string> {
+    const keys = new Map<string, string>();
+    for (const locale of listLocales()) {
+      const data = readNamespaceFile(locale, namespace);
+      if (data) flattenNamespaceInto(keys, data, `${namespace}.`);
+    }
+    return keys.keys();
   }
 
   /**
@@ -514,56 +497,21 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
    * three config topologies (named dicts, inferred-shared, neither).
    */
   function getSharedNamespaces(): readonly string[] {
-    getScopePlansCached();
-    return cachedAnalysis?.sharedNamespaces ?? [];
+    return project?.current()?.sharedNamespaces ?? [];
   }
 
   function getScopeMapPayload(): ReturnType<typeof buildScopeMap> {
-    if (cachedScopeMap) return cachedScopeMap;
-
-    // If pages aren't configured we can't walk; emit a valid but empty map.
-    if (!options?.pages || options.pages.length === 0) {
-      cachedScopeMap = {
-        version: 1,
-        defaultLocale,
-        pages: {},
-      };
-      return cachedScopeMap;
-    }
-
-    try {
-      const analysis = walkAll({
-        pages: options.pages,
-        rootDir: projectRoot,
-        localesDir: resolveLocalesPath(),
-        defaultLocale,
-        extractionScope: options?.extractionScope ?? 'global',
-        hookSources: config.extraction?.hookSources,
-        keyFields: config.extraction?.keyFields,
-        cache: extractionCache,
-      });
-      // Apply declared dynamic keys before building the scope map so dev
-      // matches prod exactly — dev types, `/__i18n/scope-map.json`, and
-      // scope-bundle responses all reflect the injected keys.
-      if (config.bundling?.dynamicKeys && config.bundling.dynamicKeys.length > 0) {
-        applyDynamicKeys(analysis, {
-          dynamicKeys: config.bundling.dynamicKeys,
+    if (!cachedScopeMap) {
+      // Without pages there is nothing to walk; emit a valid but empty map.
+      const analysis = project?.current();
+      cachedScopeMap = analysis
+        ? buildScopeMap(analysis, {
+          rootDir: projectRoot,
+          defaultLocale,
           dictionaries: config.dictionaries,
-          crossNamespacePacking: config.bundling.crossNamespacePacking,
-        });
-      }
-      cachedScopeMap = buildScopeMap(analysis, {
-        rootDir: projectRoot,
-        defaultLocale,
-        dictionaries: config.dictionaries,
-        pageIdentifier: options?.pageIdentifier,
-      });
-    } catch {
-      cachedScopeMap = {
-        version: 1,
-        defaultLocale,
-        pages: {},
-      };
+          pageIdentifier: options?.pageIdentifier,
+        })
+        : { version: 1, defaultLocale, pages: {} };
     }
     return cachedScopeMap;
   }
@@ -593,48 +541,9 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
       cachedExtrasByScope = new Map();
       cachedExtrasByNamespace = new Map();
 
-      if (config.bundling?.crossNamespacePacking && options?.pages && options.pages.length > 0) {
-        let analysis: ProjectAnalysis | undefined;
-        try {
-          analysis = walkAll({
-            pages: options.pages,
-            rootDir: projectRoot,
-            localesDir: resolveLocalesPath(),
-            defaultLocale,
-            extractionScope: options?.extractionScope ?? 'global',
-            hookSources: config.extraction?.hookSources,
-            keyFields: config.extraction?.keyFields,
-            cache: extractionCache,
-          });
-        } catch {
-          return { byScope: cachedExtrasByScope, byNamespace: cachedExtrasByNamespace };
-        }
-
-        // Apply declared dynamic keys before computing extras so dev
-        // extras indexes mirror prod.
-        if (config.bundling.dynamicKeys && config.bundling.dynamicKeys.length > 0) {
-          applyDynamicKeys(analysis, {
-            dynamicKeys: config.bundling.dynamicKeys,
-            dictionaries: config.dictionaries,
-            crossNamespacePacking: true,
-          });
-        }
-
-        const availableKeys = new Set<string>();
-        for (const route of analysis.routes) {
-          for (const key of route.keys) {
-            if (!key.dynamic) availableKeys.add(key.key);
-          }
-        }
-
-        const plans = buildScopePlans(analysis, availableKeys, {
-          crossNamespacePacking: true,
-        });
-
-        for (const plan of plans) {
-          const scopeExtras = new Set<string>();
-          for (const ns of plan.extras.keys()) scopeExtras.add(ns);
-          cachedExtrasByScope.set(plan.scope, scopeExtras);
+      if (config.bundling?.crossNamespacePacking) {
+        for (const plan of getScopePlansCached()) {
+          cachedExtrasByScope.set(plan.scope, new Set(plan.extras.keys()));
 
           let nsBucket = cachedExtrasByNamespace.get(plan.namespace);
           if (!nsBucket) {
@@ -949,20 +858,51 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
 
   /** Full refresh: startup, and locale files added or removed. */
   function refreshDevArtifacts(): void {
-    invalidateDiagnosticsCache();
+    project?.invalidate();
+    invalidateDerivedCaches();
     regenerateTypes();
     emitDevAssets();
   }
 
   /**
+   * Refresh after source edits, once a burst of them has settled. When pages
+   * use other keys or scopes than before, the browser is told to reload its
+   * translations: the bundles it has don't contain the new keys.
+   */
+  function scheduleSourceRefresh(changedFile: string): void {
+    clearTimeout(sourceRefreshTimer);
+    sourceRefreshTimer = setTimeout(() => {
+      project?.persistSoon();
+      const signature = project?.signature();
+      if (signature === publishedSignature) return;
+      publishedSignature = signature;
+
+      regenerateTypes();
+      emitDevAssets();
+      sendUpdate({ reason: 'routes', changedFile });
+    }, SOURCE_REFRESH_DELAY_MS);
+    sourceRefreshTimer.unref?.();
+  }
+
+  /** Tell connected browsers to load their translations again. */
+  function sendUpdate(update: Omit<I18nDevUpdatePayload, 'generatedAt'>): void {
+    devServer?.ws.send({
+      type: 'custom',
+      event: I18N_DEV_UPDATE_EVENT,
+      data: { ...update, generatedAt: new Date().toISOString() },
+    });
+  }
+
+  /**
    * Refresh after an existing `{locale}/{namespace}.json` changed. The
-   * namespace set is unchanged, so the walked analysis (scope plans,
-   * ownership, extras, scope map) stays valid; only locale-content caches
-   * are dropped. Types regenerate only if the change affects them, and only
-   * the public files that can contain this namespace are re-emitted.
+   * namespace set is unchanged, so the walked analysis stays valid. Scope
+   * plans are matched again because a template key (`status.${s}`) can use a
+   * key that was just added. Types regenerate only if the change affects
+   * them, and only the public files that can contain this namespace are
+   * re-emitted.
    */
   function refreshAfterNamespaceChange(locale: string, namespace: string): void {
-    cachedDiagnostics = undefined;
+    invalidateScopePlans();
     regenerateTypes();
     emitDevAssetsForNamespace(locale, namespace);
   }
@@ -1228,61 +1168,16 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
       };
     },
     /**
-     * Piggyback on Vite's transform pipeline to keep the extraction cache
-     * warm without a separate parse. Vite already tokenized this file for
-     * its own pipeline; extracting translation keys is cheap by comparison.
+     * Notices source edits. Vite transforms a changed file when the browser
+     * asks for it, which is when its keys start to matter.
      *
      * We never modify the returned code (`return null`).
      */
-    transform(code, id) {
-      if (!extractionCache) return null;
-      if (!shouldExtractId(id, projectRoot)) return null;
-
-      let stat: fs.Stats;
-      try { stat = fs.statSync(id); } catch { return null; }
-
-      const previous = extractionCache.get(id);
-      if (
-        previous &&
-        previous.mtime === stat.mtimeMs &&
-        previous.size === stat.size
-      ) {
-        return null;
+    transform(_code, id) {
+      if (shouldExtractId(id, projectRoot) && project?.noteSourceFile(id)) {
+        invalidateDerivedCaches();
+        scheduleSourceRefresh(id);
       }
-
-      const extraction = extractKeys(code, {
-        scope: options?.extractionScope ?? 'global',
-        filePath: id,
-        hookSources: config.extraction?.hookSources,
-        keyFields: config.extraction?.keyFields,
-      });
-
-      const resolvedImports: string[] = [];
-      for (const imp of extraction.imports) {
-        const resolvedImport = resolveImport(imp, id, projectRoot);
-        if (resolvedImport) resolvedImports.push(resolvedImport);
-      }
-
-      extractionCache.set(id, {
-        mtime: stat.mtimeMs,
-        size: stat.size,
-        imports: resolvedImports,
-        keys: extraction.keys,
-        scopes: extraction.scopes,
-      });
-
-      // Invalidate diagnostics + extras indexes if keys or scopes actually
-      // changed — a no-op transform (whitespace edits, reformatting) should
-      // not trigger a walk on the next scope-bundle request.
-      const previousKeys = previous?.keys.map((k) => k.key).sort().join('|') ?? '';
-      const newKeys = extraction.keys.map((k) => k.key).sort().join('|');
-      const previousScopes = (previous?.scopes ?? []).slice().sort().join('|');
-      const newScopes = extraction.scopes.slice().sort().join('|');
-
-      if (previousKeys !== newKeys || previousScopes !== newScopes) {
-        invalidateDiagnosticsCache();
-      }
-
       return null;
     },
     configResolved(resolvedConfig) {
@@ -1291,41 +1186,26 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
       logger = resolvedConfig.logger;
       publicAssetsDir = resolvePublicAssetsDir(resolvedConfig);
 
-      const cacheSettings = resolveCacheConfig(options?.cache, { rootDir: projectRoot });
-      if (cacheSettings.enabled) {
-        if (cacheSettings.clearBeforeStart) {
-          try {
-            fs.rmSync(cacheSettings.dir, { recursive: true, force: true });
-          } catch {
-            // Non-fatal — fall through to a fresh cache.
-          }
-        }
-        extractionCache = createExtractionCache({
-          dir: cacheSettings.dir,
-          pluginVersion: PLUGIN_VERSION,
-          configHash: computeConfigHash({
-            pages: options?.pages,
-            defaultLocale,
-            extractionScope: options?.extractionScope ?? 'global',
-            hookSources: config.extraction?.hookSources,
-            keyFields: config.extraction?.keyFields,
-            dictionaries: config.dictionaries,
-            crossNamespacePacking: config.bundling?.crossNamespacePacking,
-          }),
-          debug: cacheSettings.debug,
-        });
-
-        if (cacheSettings.persist) {
-          persistCacheOnce = onceFactory(() => extractionCache?.persistToDisk());
-          process.once('beforeExit', persistCacheOnce);
-          process.once('exit', persistCacheOnce);
-        }
-      }
+      project = createDevAnalysis({
+        rootDir: projectRoot,
+        localesDir: resolveLocalesPath(),
+        defaultLocale,
+        pages: options?.pages,
+        extractionScope: options?.extractionScope ?? 'global',
+        sharedConfig: config,
+        aliases: resolvedConfig.resolve?.alias ?? [],
+        cache: options?.cache,
+      });
     },
     configureServer(server) {
       const localesPath = resolveLocalesPath();
+      devServer = server;
 
       refreshDevArtifacts();
+      publishedSignature = project?.signature();
+      // Saved now rather than on exit: Ctrl+C ends the process without
+      // running exit handlers.
+      project?.persist();
 
       // Watch locale files only — type generation and bundle emission depend on them.
       // Page files are NOT watched: route diagnostics are computed on demand.
@@ -1335,22 +1215,6 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
         server.httpServer?.once('close', cleanupDevAssets);
         process.once('exit', cleanupDevAssets);
       }
-
-      const emitRefreshUpdate = (
-        filePath: string,
-        reason: 'locale' | 'routes',
-      ) => {
-        server.ws.send({
-          type: 'custom',
-          event: I18N_DEV_UPDATE_EVENT,
-          data: {
-            locales: inferChangedLocales(filePath),
-            reason,
-            changedFile: filePath,
-            generatedAt: new Date().toISOString(),
-          },
-        });
-      };
 
       const scheduleAddRefresh = (
         filePath: string,
@@ -1372,16 +1236,7 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
           pendingAddRefresh = undefined;
           if (!update) return;
           refreshDevArtifacts();
-          server.ws.send({
-            type: 'custom',
-            event: I18N_DEV_UPDATE_EVENT,
-            data: {
-              locales: update.locales,
-              reason: update.reason,
-              changedFile: update.changedFile,
-              generatedAt: new Date().toISOString(),
-            },
-          });
+          sendUpdate(update);
         }, 50);
       };
 
@@ -1401,7 +1256,10 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
           return;
         }
 
-        namespaceFileCache.delete(normalizedPath);
+        // Read again even if two saves share an mtime, but keep the data in
+        // case the file is broken now.
+        const cachedFile = namespaceFileCache.get(normalizedPath);
+        if (cachedFile) cachedFile.mtimeMs = Number.NaN;
 
         if (event === 'add') {
           scheduleAddRefresh(normalizedPath, 'locale');
@@ -1414,7 +1272,11 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
         } else {
           refreshDevArtifacts();
         }
-        emitRefreshUpdate(normalizedPath, 'locale');
+        sendUpdate({
+          locales: inferChangedLocales(normalizedPath),
+          reason: 'locale',
+          changedFile: normalizedPath,
+        });
       };
 
       server.watcher.on('change', (filePath) => {
@@ -1499,6 +1361,11 @@ export function i18nDevPlugin(config: I18nDevPluginConfig, options?: I18nDevPlug
 
         next();
       });
+    },
+    /** Vite calls this when the dev server closes or restarts. */
+    closeBundle() {
+      clearTimeout(sourceRefreshTimer);
+      project?.dispose();
     },
   };
 }

@@ -12,7 +12,7 @@ import {
   generateOverlapAnalysis,
   generateDictionaryOwnershipReport,
 } from '../../extractor/reports';
-import type { ProjectAnalysis } from '../../extractor/walker-types';
+import type { ProjectAnalysis, RouteAnalysis } from '../../extractor/walker-types';
 import type { ExtractedKey } from '../../extractor/types';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -312,6 +312,30 @@ describe('generateMissing', () => {
 });
 
 // ─── generateUnused ──────────────────────────────────────────────────────────
+
+describe('generateMissing cost', () => {
+  it('goes through the routes once, however many keys are missing', () => {
+    const keys = Array.from({ length: 20 }, (_, i) => makeKey(`cart.gone${i}`, { line: i }));
+    let visits = 0;
+    const route: RouteAnalysis = {
+      entryPoint: 'cart.tsx',
+      routeId: 'cart',
+      scopes: ['cart'],
+      entryScopes: ['cart'],
+      files: ['cart.tsx', 'item.tsx'],
+      get keys() {
+        visits++;
+        return keys;
+      },
+    };
+    const analysis = { ...makeAnalysis(), routes: [route], allKeys: keys };
+
+    const missing = generateMissing(analysis, new Map()).keys;
+    expect(missing).toHaveLength(20);
+    expect(missing[19]).toEqual({ key: 'cart.gone19', usedIn: ['cart.tsx', 'item.tsx'], line: 19 });
+    expect(visits).toBe(1);
+  });
+});
 
 describe('generateUnused', () => {
   it('detects keys in translation files not used in code', () => {

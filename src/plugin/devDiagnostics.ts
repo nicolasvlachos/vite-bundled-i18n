@@ -1,4 +1,3 @@
-import path from 'node:path';
 import type { I18nSharedConfig } from '../core/config';
 import {
   keyMatchesPattern,
@@ -9,7 +8,7 @@ import {
   flattenLocaleKeys,
   generateDictionaryOwnershipReport,
 } from '../extractor/reports';
-import { walkAll } from '../extractor/walker';
+import type { ProjectAnalysis } from '../extractor/walker-types';
 
 export interface DevDiagnosticsRoute {
   routeId: string;
@@ -48,14 +47,12 @@ export interface DevDiagnosticsPayload {
 }
 
 export interface DevDiagnosticsOptions {
-  rootDir: string;
-  pages?: string[];
+  /** The walked project. Undefined when no pages are configured. */
+  analysis: ProjectAnalysis | undefined;
   defaultLocale: string;
+  /** Absolute locales directory. */
   localesDir: string;
-  extractionScope?: 'global' | 'scoped';
   sharedConfig: I18nSharedConfig;
-  /** Optional extraction cache — skips AST parses for unchanged files. */
-  cache?: import('../extractor/extraction-cache').ExtractionCache;
 }
 
 function hasAvailableKey(availableKeys: Map<string, string[]>, fullKey: string): boolean {
@@ -73,8 +70,8 @@ function uniqueSorted(values: Iterable<string>): string[] {
 export function buildDevDiagnostics(
   options: DevDiagnosticsOptions,
 ): DevDiagnosticsPayload {
-  const pages = options.pages ?? [];
-  if (pages.length === 0) {
+  const { analysis, localesDir } = options;
+  if (!analysis) {
     return {
       available: false,
       generatedAt: new Date().toISOString(),
@@ -88,18 +85,6 @@ export function buildDevDiagnostics(
     };
   }
 
-  const localesDir = path.isAbsolute(options.localesDir)
-    ? options.localesDir
-    : path.join(options.rootDir, options.localesDir);
-  const analysis = walkAll({
-    pages,
-    rootDir: options.rootDir,
-    localesDir,
-    defaultLocale: options.defaultLocale,
-    extractionScope: options.extractionScope ?? 'global',
-    hookSources: options.sharedConfig.extraction?.hookSources,
-    cache: options.cache,
-  });
   const availableKeys = flattenLocaleKeys(localesDir, options.defaultLocale);
   const allAvailableKeys = [...availableKeys.entries()].flatMap(([namespace, keys]) =>
     keys.map((key) => `${namespace}.${key}`),

@@ -1,5 +1,6 @@
 import { createI18n } from './core/createI18n';
 import { createTranslations } from './core/getTranslations';
+import { SERVER_DATA_ATTRIBUTE, type ServerData } from './core/server-data';
 import type {
   I18nConfig,
   I18nInstance,
@@ -22,29 +23,16 @@ export function applyServerResources(
 }
 
 /**
- * Serialize translation resources into a `<script>` tag that sets
- * `window.__I18N_RESOURCES__` for client-side auto-hydration.
+ * Serializes translation resources into a `<script>` tag for the page.
  *
- * @param resources - Namespace-keyed translation data
- * @param locale - Active locale code
- * @param scopes - Scope ids included in the serialized data
- * @param dictionaries - Dictionary names included in the serialized data
- * @returns A safe `<script>` string with escaped JSON
+ * It holds JSON and no code, so browsers have nothing to run and a Content
+ * Security Policy has nothing to block. The package reads it in the browser
+ * and sets `window.__I18N_RESOURCES__` (see `core/server-data.ts`).
  */
-function serializeResources(
-  resources: Record<string, NestedTranslations>,
-  locale: string,
-  scopes?: string[],
-  dictionaries?: string[],
-): string {
-  const json = JSON.stringify({ locale, resources, scopes, dictionaries });
-  const safe = json.replace(/</g, '\\u003c');
-  return `<script>window.__I18N_RESOURCES__=${safe}</script>`;
-}
-
-/** Extract the root namespace from a scope identifier (e.g. `'products.show'` → `'products'`). */
-function inferScopeNamespace(scope: string): string {
-  return scope.includes('.') ? scope.slice(0, scope.indexOf('.')) : scope;
+function serializeResources(data: ServerData): string {
+  // `<` could end the tag or start a comment in it.
+  const json = JSON.stringify(data).replace(/</g, '\\u003c');
+  return `<script type="application/json" ${SERVER_DATA_ATTRIBUTE}>${json}</script>`;
 }
 
 /**
@@ -75,13 +63,11 @@ export async function initServerI18n(
     await instance.loadScope(activeLocale, scope);
   }
 
-  const namespaces = new Set<string>(instance.getDictionaryNamespaces());
-  if (scope) {
-    namespaces.add(inferScopeNamespace(scope));
-  }
-
+  // The instance is fresh, so everything it holds was loaded for this render.
+  // A scope bundle can carry keys from other namespaces, and the client won't
+  // request the scope again once it is marked as loaded.
   const resources: Record<string, NestedTranslations> = {};
-  for (const namespace of namespaces) {
+  for (const namespace of instance.getLoadedNamespaces(activeLocale)) {
     const data = instance.getResource(activeLocale, namespace);
     if (data) {
       resources[namespace] = data;
@@ -90,12 +76,12 @@ export async function initServerI18n(
 
   return {
     translations: createTranslations(instance, activeLocale),
-    scriptTag: serializeResources(
+    scriptTag: serializeResources({
+      locale: activeLocale,
       resources,
-      activeLocale,
-      scope ? [scope] : [],
-      instance.getDictionaryNames(),
-    ),
+      scopes: scope ? [scope] : [],
+      dictionaries: instance.getDictionaryNames(),
+    }),
     instance,
   };
 }

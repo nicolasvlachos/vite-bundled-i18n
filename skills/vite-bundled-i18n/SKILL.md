@@ -43,7 +43,8 @@ description: Use when adding, migrating, configuring, debugging, or reviewing vi
 
 - Use literal `useI18n('scope.name')` calls in route/page components so the extractor can map keys to bundles.
 - Keep translation keys fully qualified, for example `products.show.title`.
-- Do not hide `t()` behind aliases, prop-passed translators, member access, or string concatenation unless the app also configures dynamic keys and lint rules.
+- Do not hide `t()` behind aliases, prop-passed translators, or member access. Those calls are not extracted.
+- A template such as `` t(`orders.status.${status}`) `` ships every key that fits it. Write it inside `t()`, start it with the namespace, and keep it to small groups of keys. Declare other runtime keys in `bundling.dynamicKeys`.
 - Put app-wide labels, navigation, actions, and shell text in dictionaries. Put page-specific text in page scopes.
 - Add `vite-bundled-i18n/eslint` rules when the app uses ESLint. Use `recommended` during adoption and `strict` once locale layout is stable.
 - Treat generated files and `.i18n/` artifacts as build output unless the consumer app has a deliberate checked-in artifact workflow.

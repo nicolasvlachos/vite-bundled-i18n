@@ -61,20 +61,19 @@ export function resolveKey(
   data: NestedTranslations,
   keyPath: string,
 ): string | undefined {
-  if (!keyPath) return undefined;
+  const value = keyPath ? getPath(data, keyPath) : undefined;
+  return typeof value === 'string' ? value : undefined;
+}
 
-  const segments = keyPath.split('.');
-  let current: NestedTranslations | string = data;
-
-  for (const segment of segments) {
-    if (typeof current !== 'object' || current === null) {
-      return undefined;
-    }
+/** What is at a dot-separated path, a string or a branch, or `undefined`. */
+export function getPath(
+  data: NestedTranslations,
+  keyPath: string,
+): NestedTranslations | string | undefined {
+  let current: NestedTranslations | string | undefined = data;
+  for (const segment of keyPath.split('.')) {
+    if (typeof current !== 'object' || current === null) return undefined;
     current = current[segment];
-    if (current === undefined) {
-      return undefined;
-    }
   }
-
-  return typeof current === 'string' ? current : undefined;
+  return current;
 }

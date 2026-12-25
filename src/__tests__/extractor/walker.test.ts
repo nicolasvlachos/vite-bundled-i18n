@@ -6,6 +6,7 @@ import {
   resolveImport,
   deriveRouteId,
   discoverNamespaces,
+  walkAll,
   walkRoute,
 } from '../../extractor/walker';
 import { createExtractionCache } from '../../extractor/extraction-cache';
@@ -69,6 +70,69 @@ describe('resolveImport', () => {
     const from = path.join(tmpDir, 'src/App.tsx');
     const result = resolveImport('@/components/Header', from, tmpDir);
     expect(result).toBe(path.join(tmpDir, 'src/components/Header.tsx'));
+  });
+
+  it('resolves tsconfig path aliases without baseUrl', () => {
+    writeFile('tsconfig.json', JSON.stringify({ compilerOptions: { paths: { '@/*': ['./src/*'] } } }));
+    writeFile('src/components/Header.tsx', '');
+    expect(resolveImport('@/components/Header', path.join(tmpDir, 'src/App.tsx'), tmpDir))
+      .toBe(path.join(tmpDir, 'src/components/Header.tsx'));
+  });
+
+  it('resolves aliases inherited from an extended tsconfig in another folder', () => {
+    writeFile('config/tsconfig.base.json', JSON.stringify({ compilerOptions: { paths: { '~/*': ['../src/*'] } } }));
+    writeFile('tsconfig.json', JSON.stringify({ extends: './config/tsconfig.base.json' }));
+    writeFile('src/ui/Card.tsx', '');
+    expect(resolveImport('~/ui/Card', path.join(tmpDir, 'src/App.tsx'), tmpDir))
+      .toBe(path.join(tmpDir, 'src/ui/Card.tsx'));
+  });
+
+  it('falls through to tsconfig.json when tsconfig.app.json has no paths', () => {
+    writeFile('tsconfig.app.json', JSON.stringify({ compilerOptions: { strict: true } }));
+    writeFile('tsconfig.json', JSON.stringify({ compilerOptions: { paths: { '@/*': ['./src/*'] } } }));
+    writeFile('src/ui/Card.tsx', '');
+    expect(resolveImport('@/ui/Card', path.join(tmpDir, 'src/App.tsx'), tmpDir))
+      .toBe(path.join(tmpDir, 'src/ui/Card.tsx'));
+  });
+
+  it('resolves explicit extensions', () => {
+    const from = path.join(tmpDir, 'src/App.tsx');
+    for (const file of ['Header.tsx', 'util.ts', 'Old.jsx', 'legacy.js', 'esm.mjs', 'mod.mts']) {
+      writeFile(`src/${file}`, '');
+      expect(resolveImport(`./${file}`, from)).toBe(path.join(tmpDir, 'src', file));
+    }
+  });
+
+  it('maps JavaScript extensions to their TypeScript source', () => {
+    const from = path.join(tmpDir, 'src/App.tsx');
+    writeFile('src/util.ts', '');
+    writeFile('src/Header.tsx', '');
+    writeFile('src/Card.tsx', '');
+    expect(resolveImport('./util.js', from)).toBe(path.join(tmpDir, 'src/util.ts'));
+    expect(resolveImport('./Header.js', from)).toBe(path.join(tmpDir, 'src/Header.tsx'));
+    expect(resolveImport('./Card.jsx', from)).toBe(path.join(tmpDir, 'src/Card.tsx'));
+  });
+
+  it('resolves names that contain a dot', () => {
+    writeFile('src/user.service.ts', '');
+    expect(resolveImport('./user.service', path.join(tmpDir, 'src/App.tsx')))
+      .toBe(path.join(tmpDir, 'src/user.service.ts'));
+  });
+
+  it('resolves JavaScript index files', () => {
+    writeFile('src/components/index.js', '');
+    expect(resolveImport('./components', path.join(tmpDir, 'src/App.tsx')))
+      .toBe(path.join(tmpDir, 'src/components/index.js'));
+  });
+
+  it('ignores stylesheets, JSON and directories', () => {
+    writeFile('src/app.css', '');
+    writeFile('src/data.json', '{}');
+    writeFile('src/folder.js/readme.txt', '');
+    const from = path.join(tmpDir, 'src/App.tsx');
+    expect(resolveImport('./app.css', from)).toBeUndefined();
+    expect(resolveImport('./data.json', from)).toBeUndefined();
+    expect(resolveImport('./folder.js', from)).toBeUndefined();
   });
 
   it('returns undefined for unresolvable imports', () => {
@@ -514,5 +578,100 @@ describe('walkRoute with ExtractionCache', () => {
     expect(warm.files).toHaveLength(2);
     extractSpy.mockRestore();
     fs.rmSync(cacheDir, { recursive: true, force: true });
+  });
+});
+
+describe('walkAll — lazy imports', () => {
+  const keysOf = (routeId: string, pages = ['src/pages/**/*.tsx']) => {
+    const analysis = walkAll({ pages, rootDir: tmpDir, localesDir: 'locales', defaultLocale: 'en' });
+    return analysis.routes.find((route) => route.routeId === routeId)!.keys.map((key) => key.key).sort();
+  };
+  const page = (name: string, extra = '') => writeFile(`src/pages/${name}.tsx`, `
+    import { useI18n } from 'vite-bundled-i18n/react';
+    ${extra}
+    export default function Page() { const { t } = useI18n('${name.toLowerCase()}.show'); return t('${name.toLowerCase()}.show.title'); }
+  `);
+  const component = (file: string, key: string) => writeFile(file, `
+    import { useI18n } from 'vite-bundled-i18n/react';
+    export default function C() { const { t } = useI18n(); return t('${key}'); }
+  `);
+
+  it('follows lazy components', () => {
+    page('Cart', "const Modal = lazy(() => import('../components/Modal'));");
+    component('src/components/Modal.tsx', 'cart.show.modal');
+    expect(keysOf('Cart')).toEqual(['cart.show.modal', 'cart.show.title']);
+  });
+
+  it('does not pull every page into a page that imports the router', () => {
+    page('Cart', "import { paths } from '../router';");
+    page('Admin');
+    writeFile('src/router.tsx', `
+      export const paths = {};
+      export const routes = [lazy(() => import('./pages/Cart')), lazy(() => import('./pages/Admin'))];
+    `);
+    expect(keysOf('Cart')).toEqual(['cart.show.title']);
+  });
+
+  it('follows a lazy component that the pages glob also matches when it has no scope', () => {
+    page('Cart', "const Modal = lazy(() => import('./cart/Modal'));");
+    component('src/pages/cart/Modal.tsx', 'cart.show.modal');
+    expect(keysOf('Cart')).toEqual(['cart.show.modal', 'cart.show.title']);
+  });
+
+  it('leaves a lazy sub-page with its own scope to its own bundle', () => {
+    page('Cart', "const Admin = lazy(() => import('./Admin'));");
+    page('Admin');
+    expect(keysOf('Cart')).toEqual(['cart.show.title']);
+  });
+});
+
+describe('walkAll — imports of cached files', () => {
+  it('finds an import target that was created after the importer was cached', () => {
+    writeFile('src/pages/Cart.tsx', `
+      import { useI18n } from 'vite-bundled-i18n/react';
+      import { Total } from '../components/Total';
+      export default function Cart() { const { t } = useI18n('cart.show'); return t('cart.show.title'); }
+    `);
+    const cache = createExtractionCache({ dir: path.join(tmpDir, 'cache'), pluginVersion: '1', configHash: 'x' });
+    const walk = () => walkAll({
+      pages: ['src/pages/*.tsx'], rootDir: tmpDir, localesDir: 'locales', defaultLocale: 'en', cache,
+    }).allKeys.map((key) => key.key);
+
+    expect(walk()).toEqual(['cart.show.title']);
+    writeFile('src/components/Total.tsx', `
+      import { useI18n } from 'vite-bundled-i18n/react';
+      export function Total() { const { t } = useI18n(); return t('cart.show.total'); }
+    `);
+    expect(walk()).toEqual(['cart.show.title', 'cart.show.total']);
+  });
+
+  it('picks up aliases added after the importer was cached', () => {
+    writeFile('src/pages/Cart.tsx', "import '@/components/Total';");
+    writeFile('src/components/Total.tsx', "import { t } from 'vite-bundled-i18n';\nt('cart.show.total');");
+    const cache = createExtractionCache({ dir: path.join(tmpDir, 'cache'), pluginVersion: '1', configHash: 'x' });
+    const walk = () => walkAll({
+      pages: ['src/pages/*.tsx'], rootDir: tmpDir, localesDir: 'locales', defaultLocale: 'en', cache,
+    }).allKeys.map((key) => key.key);
+
+    expect(walk()).toEqual([]);
+    writeFile('tsconfig.json', JSON.stringify({ compilerOptions: { paths: { '@/*': ['./src/*'] } } }));
+    expect(walk()).toEqual(['cart.show.total']);
+  });
+});
+
+describe('walkRoute — optional keys', () => {
+  it('treats a key as required when any call requires it', () => {
+    const entry = writeFile('src/pages/Cart.tsx', `
+      import { useI18n } from 'vite-bundled-i18n/react';
+      export default function Cart() {
+        const { t, tryGet } = useI18n('cart.show');
+        return [tryGet('cart.note'), tryGet('cart.title'), t('cart.title')];
+      }
+    `);
+    const { keys } = walkRoute(entry, { rootDir: tmpDir, extractionScope: 'global' });
+    expect(keys.map(({ key, optional }) => ({ key, optional: optional === true }))).toEqual([
+      { key: 'cart.note', optional: true },
+      { key: 'cart.title', optional: false },
+    ]);
   });
 });

@@ -63,13 +63,6 @@ export interface ReadinessGate {
 export function createReadinessGate(): ReadinessGate {
   const pending = new Set<symbol>();
   const listeners = new Set<(ready: boolean) => void>();
-  let readyResolvers: Array<() => void> = [];
-
-  function flushReady(): void {
-    const toResolve = readyResolvers;
-    readyResolvers = [];
-    for (const resolve of toResolve) resolve();
-  }
 
   function notify(): void {
     const isReady = pending.size === 0;
@@ -79,7 +72,11 @@ export function createReadinessGate(): ReadinessGate {
     for (const listener of [...listeners]) {
       try { listener(isReady); } catch { /* a buggy listener must not take down the gate */ }
     }
-    if (isReady) flushReady();
+  }
+
+  function subscribe(listener: (ready: boolean) => void): () => void {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
   }
 
   return {
@@ -88,27 +85,24 @@ export function createReadinessGate(): ReadinessGate {
       pending.add(token);
       notify();
 
-      let released = false;
       return () => {
-        if (released) return;
-        released = true;
-        if (!pending.has(token)) return;
-        pending.delete(token);
-        notify();
+        // Only the first release finds it, and none after a reset.
+        if (pending.delete(token)) notify();
       };
     },
 
     whenReady() {
       if (pending.size === 0) return Promise.resolve();
       return new Promise<void>((resolve) => {
-        readyResolvers.push(resolve);
+        const stop = subscribe((isReady) => {
+          if (!isReady) return;
+          stop();
+          resolve();
+        });
       });
     },
 
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => { listeners.delete(listener); };
-    },
+    subscribe,
 
     get ready() { return pending.size === 0; },
     get pendingCount() { return pending.size; },

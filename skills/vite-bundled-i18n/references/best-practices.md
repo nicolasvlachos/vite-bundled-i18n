@@ -29,7 +29,11 @@ Prefer extractor-visible code:
 ```ts
 const { t } = useI18n('products.show');
 t('products.show.title', 'Product details');
+t(isNew ? 'products.show.new' : 'products.show.used'); // ships both keys
+t(`products.status.${status}`); // ships all of products.status.*
 ```
+
+Use templates for small groups of keys only: `` t(`products.${key}`) `` ships the whole namespace.
 
 Avoid these patterns unless the app has explicit mitigation:
 
@@ -48,6 +52,7 @@ t['products.show.title'];
 Mitigations:
 
 - Add `vite-bundled-i18n/eslint` so blind spots fail early.
+- Use `i18nKey('products.show.title')` for keys in objects that several files import. A plain `as const` map is only read at the top level of the file that calls `t()`.
 - Use `bundling.dynamicKeys` for a small known set of runtime-computed keys.
 - Use `extraction.keyFields` for config/data objects that carry literal key strings.
 - Use `extraction.hookSources` when the app wraps or re-exports `useI18n`.

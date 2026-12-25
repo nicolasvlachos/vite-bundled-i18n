@@ -1,25 +1,36 @@
-import type { I18nConfig, I18nInstance, NestedTranslations } from './types';
+import type {
+  I18nConfig,
+  I18nInstance,
+  NestedTranslations,
+  RuntimeCacheConfig,
+} from './types';
 import { resolveKey, inferNamespace, extractSubkey } from './resolver';
 import { interpolate } from './interpolator';
 import {
-  compiledHasKeyInMap,
   compiledTryTranslateFromMap,
   loadCompiledManifest,
   type CompiledManifestModule,
   type CompiledTranslationMap,
 } from './compiled-runtime';
+import { createDevUpdateHandler } from './live-reload';
 import {
   getDefinedDevFlag,
   getHmrClient,
   I18N_DEV_UPDATE_EVENT,
   isDevRuntime,
+  type HmrClient,
   type I18nDevUpdatePayload,
 } from './runtime-env';
 import { createKeyTracker } from './services/key-tracker';
-import { createCacheManager } from './services/cache-manager';
+import { createCacheManager, type CacheManager } from './services/cache-manager';
 import { createBundleLoader, type CompiledLoader } from './services/bundle-loader';
 import { createLocaleManager } from './services/locale-manager';
 import { createReadinessGate } from './services/readiness-gate';
+import { registerLookupSource, type LookupSource } from './translation-subscription';
+import { exposeServerData } from './server-data';
+
+// On import, so that code which creates an instance can already read it.
+exposeServerData();
 
 // ---------------------------------------------------------------------------
 // Exported helpers
@@ -32,27 +43,19 @@ import { createReadinessGate } from './services/readiness-gate';
 export async function resolveRequestInit(
   requestInit: RequestInit | (() => RequestInit | Promise<RequestInit>) | undefined,
 ): Promise<RequestInit | undefined> {
-  if (requestInit === undefined) return undefined;
-  if (typeof requestInit === 'function') return requestInit();
-  return requestInit;
+  return typeof requestInit === 'function' ? requestInit() : requestInit;
 }
 
 // ---------------------------------------------------------------------------
 // Internal config helpers
 // ---------------------------------------------------------------------------
 
-function getInjectedI18nBase(): string | undefined {
-  return typeof __VITE_I18N_BASE__ !== 'undefined'
-    ? __VITE_I18N_BASE__
-    : undefined;
-}
-
 /**
  * Resolves the base path for bundle fetches.
  * Resolution order: config.publicBase > __VITE_I18N_BASE__ > '/__i18n'
  */
 function resolveI18nBase(config: I18nConfig): string {
-  return config.publicBase ?? getInjectedI18nBase() ?? '/__i18n';
+  return config.publicBase ?? (typeof __VITE_I18N_BASE__ !== 'undefined' ? __VITE_I18N_BASE__ : '/__i18n');
 }
 
 /**
@@ -70,26 +73,34 @@ function getInjectedCompiledManifestUrl(): string | null | undefined {
 }
 
 function shouldUseCompiledRuntime(config: I18nConfig, manifestUrl?: string): boolean {
-  if (config.compiled?.enabled === false) return false;
-  if (config.compiled?.enabled === true) return true;
-  if (isDevRuntime()) return false;
+  const { enabled, manifestUrl: ownManifestUrl, loadManifest } = config.compiled ?? {};
+  if (typeof enabled === 'boolean') return enabled;
+  if (typeof __VITE_I18N_DEV__ !== 'undefined' ? __VITE_I18N_DEV__ : isDevRuntime()) return false;
   // 'auto' and unset: only when compiled modules can exist. When the build
   // says it wrote none, a derived URL (publicBase, resolveUrl) would point at
   // a missing manifest; only an explicit manifestUrl or loader still counts.
-  if (
-    getInjectedCompiledManifestUrl() === null
-    && !config.compiled?.manifestUrl
-    && !config.compiled?.loadManifest
-  ) {
-    return false;
-  }
-  return !!manifestUrl;
+  return !!manifestUrl
+    && (getInjectedCompiledManifestUrl() !== null || !!ownManifestUrl || !!loadManifest);
 }
 
 /** Whether dev-namespace scope bundles should be used (dev mode without resolveUrl). */
 function shouldUseDevNamespaceScopeBundles(config: I18nConfig): boolean {
   if (config.resolveUrl) return false;
-  return getDefinedDevFlag() === true;
+  return typeof __VITE_I18N_DEV__ !== 'undefined' ? __VITE_I18N_DEV__ : getDefinedDevFlag() === true;
+}
+
+/** Writes nested translations into a compiled map as `prefix.path.to.leaf` entries. */
+function flattenInto(
+  map: CompiledTranslationMap,
+  prefix: string,
+  data: NestedTranslations | null | undefined,
+): void {
+  if (!data) return;
+  for (const [key, value] of Object.entries(data)) {
+    const fullKey = `${prefix}.${key}`;
+    if (typeof value === 'string') map.set(fullKey, value);
+    else if (typeof value === 'object') flattenInto(map, fullKey, value);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -134,11 +145,10 @@ function shouldUseDevNamespaceScopeBundles(config: I18nConfig): boolean {
 export function createI18n(config: I18nConfig): I18nInstance {
   // -- Config validation ------------------------------------------------------
 
-  if (!config.locale || typeof config.locale !== 'string') {
-    throw new Error('vite-bundled-i18n: locale must be a non-empty string');
-  }
-  if (!config.defaultLocale || typeof config.defaultLocale !== 'string') {
-    throw new Error('vite-bundled-i18n: defaultLocale must be a non-empty string');
+  for (const field of ['locale', 'defaultLocale'] as const) {
+    if (!config[field] || typeof config[field] !== 'string') {
+      throw new Error(`vite-bundled-i18n: ${field} must be a non-empty string`);
+    }
   }
   if (!Array.isArray(config.supportedLocales) || config.supportedLocales.length === 0) {
     throw new Error('vite-bundled-i18n: supportedLocales must be a non-empty array');
@@ -169,25 +179,20 @@ export function createI18n(config: I18nConfig): I18nInstance {
   const useCompiledRuntime = shouldUseCompiledRuntime(config, compiledManifestUrl);
   let compiledRuntimeActive = useCompiledRuntime;
 
-  let compiledManifestPromise: Promise<CompiledManifestModule | null> | null = null;
+  let compiledManifestPromise: Promise<CompiledManifestModule | null> | undefined;
   const compiledLocaleMaps = new Map<string, CompiledTranslationMap>();
 
   function getCompiledLocaleMap(locale: string): CompiledTranslationMap {
-    const existing = compiledLocaleMaps.get(locale);
-    if (existing) return existing;
-    const created = new Map<string, string>();
-    compiledLocaleMaps.set(locale, created);
-    return created;
+    let map = compiledLocaleMaps.get(locale);
+    if (!map) compiledLocaleMaps.set(locale, map = new Map());
+    return map;
   }
 
   async function getCompiledManifest(): Promise<CompiledManifestModule | null> {
-    if (!useCompiledRuntime) return null;
-    if (!compiledManifestUrl && !config.compiled?.loadManifest) return null;
-    if (!compiledManifestPromise) {
-      const manifestLoader = config.compiled?.loadManifest
-        ? config.compiled.loadManifest
-        : () => loadCompiledManifest(compiledManifestUrl!);
-      compiledManifestPromise = manifestLoader().catch((error) => {
+    const loadManifest = config.compiled?.loadManifest;
+    if (!compiledManifestUrl && !loadManifest) return null;
+    return compiledManifestPromise ??= (loadManifest ? loadManifest() : loadCompiledManifest(compiledManifestUrl!))
+      .catch((error) => {
         compiledRuntimeActive = false;
         console.warn(
           `vite-bundled-i18n: Failed to load compiled manifest from "${compiledManifestUrl}". Falling back to JSON bundles.`,
@@ -195,119 +200,127 @@ export function createI18n(config: I18nConfig): I18nInstance {
         );
         return null;
       });
-    }
-    return compiledManifestPromise;
   }
 
+  /** Returns `false` when the module is missing or broken, so JSON is used instead. */
   async function loadCompiledModule(
     locale: string,
+    name: string,
     loader: (() => Promise<{ default: CompiledTranslationMap }>) | undefined,
+    applyAfter?: Promise<void>,
   ): Promise<boolean> {
     if (!loader) return false;
-    const module = await loader();
-    const localeMap = getCompiledLocaleMap(locale);
-    for (const [key, value] of module.default) {
-      localeMap.set(key, value);
+
+    let module: { default: CompiledTranslationMap };
+    try {
+      module = await loader();
+    } catch (error) {
+      console.warn(
+        `vite-bundled-i18n: Failed to load compiled translations for "${name}" (${locale}). Falling back to the JSON bundle.`,
+        error,
+      );
+      return false;
     }
+    if (applyAfter) await applyAfter;
+
+    const localeMap = getCompiledLocaleMap(locale);
+    for (const [key, value] of module.default) localeMap.set(key, value);
     return true;
   }
 
   // -- Create services --------------------------------------------------------
 
-  const keyTracker = createKeyTracker(isDevRuntime());
+  // Written out here, not behind a helper: production builds replace the flag
+  // with `false` and drop the tracker with everything it needs.
+  const keyTracker = (typeof __VITE_I18N_DEV__ !== 'undefined' ? __VITE_I18N_DEV__ : isDevRuntime())
+    ? createKeyTracker(true)
+    : undefined;
   const gate = createReadinessGate();
 
-  const cache = createCacheManager(
-    { dictionaries: config.dictionaries, cache: config.cache },
-    { devNamespaceMode },
-  );
+  /** Shared with the React and Vue adapters, see `translation-subscription.ts`. */
+  const source: LookupSource = { users: new Set() };
+
+  const storeCache = createCacheManager(frozenConfig, {
+    users: source.users,
+    getLocale: () => localeManager.getLocale(),
+  });
+
+  // Compiled lookups only read the flat maps. Mirror everything that reaches
+  // the JSON store (server hydration, `addResources`, bundles without a
+  // compiled module) so it resolves in compiled mode too.
+  const cache: CacheManager = useCompiledRuntime
+    ? {
+        ...storeCache,
+        addResources(locale, namespace, data, options) {
+          flattenInto(getCompiledLocaleMap(locale), namespace, data);
+          storeCache.addResources(locale, namespace, data, options);
+        },
+      }
+    : storeCache;
 
   // Build a compiled loader bridge that the BundleLoader can use
   // to try compiled modules before falling back to fetch.
   const compiledLoader: CompiledLoader | undefined = useCompiledRuntime
     ? {
-        async loadDictionary(locale: string, name: string): Promise<boolean> {
+        async loadDictionary(locale, name, applyAfter) {
           const manifest = await getCompiledManifest();
-          return loadCompiledModule(locale, manifest?.dictionaries?.[name]?.[locale]);
+          return loadCompiledModule(locale, name, manifest?.dictionaries?.[name]?.[locale], applyAfter);
         },
-        async loadScope(locale: string, scope: string): Promise<boolean> {
+        async loadScope(locale, scope) {
           const manifest = await getCompiledManifest();
-          return loadCompiledModule(locale, manifest?.scopes?.[scope]?.[locale]);
+          return loadCompiledModule(locale, scope, manifest?.scopes?.[scope]?.[locale]);
         },
       }
     : undefined;
 
-  /** Tracks whether a consolidated fetch error has been emitted. */
-  let fetchErrorEmitted = false;
+  const runtimeCache = config.cache?.runtime;
+  const pinDictionaries = runtimeCache !== 'none'
+    && ((runtimeCache as RuntimeCacheConfig | undefined)?.pinDictionaries ?? true);
 
-  const loader = createBundleLoader(
-    {
-      locale: config.locale,
-      defaultLocale: config.defaultLocale,
-      localesDir: config.localesDir,
-      dictionaries: config.dictionaries,
-      requestInit: config.requestInit,
-      resolveUrl: config.resolveUrl,
+  const loader = createBundleLoader(frozenConfig, cache, i18nBase, {
+    devNamespaceMode,
+    compiledLoader,
+    onFetchError() {
+      console.error(
+        'vite-bundled-i18n: Cannot load translations. ' +
+        'Ensure __i18n assets are accessible at the configured base path. ' +
+        'Are you running the Vite dev server, or have you built with the i18n plugin?'
+      );
     },
-    cache,
-    i18nBase,
-    {
-      devNamespaceMode,
-      compiledLoader,
-      onFetchError() {
-        if (!fetchErrorEmitted) {
-          fetchErrorEmitted = true;
-          console.error(
-            'vite-bundled-i18n: Cannot load translations. ' +
-            'Ensure __i18n assets are accessible at the configured base path. ' +
-            'Are you running the Vite dev server, or have you built with the i18n plugin?'
-          );
-        }
-      },
-      pinDictionaries: (() => {
-        const runtime = config.cache?.runtime;
-        if (runtime === 'none') return false;
-        if (runtime === 'memory' || runtime == null) return true;
-        return runtime.pinDictionaries ?? true;
-      })(),
-    },
-  );
+    pinDictionaries,
+  });
 
   const localeManager = createLocaleManager(config.locale, loader, cache);
 
-  // -- Warning suppression for loading scopes --------------------------------
-
-  /** Scopes currently being loaded by useI18n hooks. */
-  const loadingScopes = new Set<string>();
-
-  /**
-   * The scope the host adapter is currently rendering under, if any. Set by
-   * {@link I18nInstance.setActiveScope} (called by `useI18n(scope)` on every
-   * render and by `getTranslations(instance, scope)`). Annotated onto every
-   * {@link KeyUsageEntry.scope} so the devtools panel can filter stale
-   * entries from other routes without waiting for a locale change.
-   */
-  let activeScope: string | undefined;
-
-  /**
-   * Check if a key belongs to a scope that's currently loading.
-   * If so, the missing-key warning should be suppressed.
-   */
-  function isKeyInLoadingScope(key: string): boolean {
-    if (loadingScopes.size === 0) return false;
-    for (const scope of loadingScopes) {
-      // A scope like 'products.index' covers keys starting with 'products.'
-      const ns = scope.indexOf('.') === -1 ? scope : scope.slice(0, scope.indexOf('.'));
-      if (key.startsWith(`${ns}.`)) return true;
-    }
-    return false;
-  }
-
   // -- Translate / hasKey (orchestrator owns these) ---------------------------
 
+  /** The translation in one locale, from the compiled map or the JSON cache. */
+  function find(
+    locale: string,
+    key: string,
+    params?: Record<string, unknown>,
+  ): string | undefined {
+    if (compiledRuntimeActive) {
+      return compiledTryTranslateFromMap(getCompiledLocaleMap(locale), key, params);
+    }
+    const subkey = extractSubkey(key);
+    const data = subkey ? cache.getResource(locale, inferNamespace(key)) : undefined;
+    const value = data && resolveKey(data, subkey);
+    return value === undefined ? undefined : interpolate(value, params);
+  }
+
+  /** The translation in the default locale, unless that was the one tried first. */
+  function findInDefault(
+    locale: string,
+    key: string,
+    params?: Record<string, unknown>,
+  ): string | undefined {
+    return locale === config.defaultLocale ? undefined : find(config.defaultLocale, key, params);
+  }
+
   /**
-   * Resolves a fully qualified key against the cache, with fallback chain.
-   * When compiled runtime is active, delegates to the compiled map instead.
+   * Resolves a fully qualified key: requested locale, default locale, fallback
+   * string, and the key itself when there is nothing else.
    * Records the resolution in the key tracker for dev diagnostics.
    */
   function translate(
@@ -316,76 +329,26 @@ export function createI18n(config: I18nConfig): I18nInstance {
     params?: Record<string, unknown>,
     fallback?: string,
   ): string {
-    if (compiledRuntimeActive) {
-      const namespace = inferNamespace(key);
-      // Try requested locale
-      const primaryValue = compiledTryTranslateFromMap(getCompiledLocaleMap(locale), key, params);
-      if (primaryValue !== undefined) {
-        keyTracker.recordUsage(key, namespace, locale, 'primary', activeScope);
-        return primaryValue;
-      }
-      // Fallback to default locale (same chain as JSON mode)
-      if (locale !== config.defaultLocale) {
-        const fallbackValue = compiledTryTranslateFromMap(getCompiledLocaleMap(config.defaultLocale), key, params);
-        if (fallbackValue !== undefined) {
-          keyTracker.recordUsage(key, namespace, locale, 'fallback-locale', activeScope);
-          return fallbackValue;
-        }
-      }
-      // Fallback string or key
-      if (fallback !== undefined) {
-        keyTracker.recordUsage(key, namespace, locale, 'fallback-string', activeScope);
-        return interpolate(fallback, params);
-      }
-      if (!isKeyInLoadingScope(key)) {
-        keyTracker.recordUsage(key, namespace, locale, 'key-as-value', activeScope);
-        keyTracker.warnMissing(key, locale);
-      }
-      return key;
-    }
+    source.observe?.(locale, key);
 
-    const namespace = inferNamespace(key);
-    const subkey = extractSubkey(key);
+    const own = find(locale, key, params);
+    const translated = own ?? findInDefault(locale, key, params);
+    const value = translated ?? (fallback === undefined ? undefined : interpolate(fallback, params));
 
-    if (!subkey) {
-      keyTracker.recordUsage(key, namespace, locale, 'fallback-string', activeScope);
-      if (fallback !== undefined) return interpolate(fallback, params);
-      return key;
-    }
-
-    // Try requested locale
-    const data = cache.getResource(locale, namespace);
-    if (data) {
-      const value = resolveKey(data, subkey);
+    if (keyTracker) {
       if (value !== undefined) {
-        keyTracker.recordUsage(key, namespace, locale, 'primary', activeScope);
-        return interpolate(value, params);
+        const resolvedFrom = translated === undefined
+          ? 'fallback-string'
+          : own === undefined ? 'fallback-locale' : 'primary';
+        keyTracker.recordUsage(key, inferNamespace(key), locale, resolvedFrom);
+      } else if (!compiledRuntimeActive && !extractSubkey(key)) {
+        // Only a namespace, which is not a key that could be missing.
+        keyTracker.recordUsage(key, inferNamespace(key), locale, 'fallback-string');
+      } else {
+        keyTracker.recordMissing(key, inferNamespace(key), locale);
       }
     }
-
-    // Fallback to default locale
-    if (locale !== config.defaultLocale) {
-      const fallbackData = cache.getResource(config.defaultLocale, namespace);
-      if (fallbackData) {
-        const value = resolveKey(fallbackData, subkey);
-        if (value !== undefined) {
-          keyTracker.recordUsage(key, namespace, locale, 'fallback-locale', activeScope);
-          return interpolate(value, params);
-        }
-      }
-    }
-
-    // Return fallback string or key
-    if (fallback !== undefined) {
-      keyTracker.recordUsage(key, namespace, locale, 'fallback-string', activeScope);
-      return interpolate(fallback, params);
-    }
-
-    if (!isKeyInLoadingScope(key)) {
-      keyTracker.recordUsage(key, namespace, locale, 'key-as-value', activeScope);
-      keyTracker.warnMissing(key, locale);
-    }
-    return key;
+    return value ?? key;
   }
 
   function tryTranslate(
@@ -393,165 +356,87 @@ export function createI18n(config: I18nConfig): I18nInstance {
     key: string,
     params?: Record<string, unknown>,
   ): string | undefined {
-    if (compiledRuntimeActive) {
-      const value = compiledTryTranslateFromMap(getCompiledLocaleMap(locale), key, params);
-      if (value !== undefined) return value;
-      // Fallback to default locale
-      if (locale !== config.defaultLocale) {
-        return compiledTryTranslateFromMap(getCompiledLocaleMap(config.defaultLocale), key, params);
-      }
-      return undefined;
-    }
-
-    const namespace = inferNamespace(key);
-    const subkey = extractSubkey(key);
-    if (!subkey) return undefined;
-
-    const data = cache.getResource(locale, namespace);
-    if (data) {
-      const value = resolveKey(data, subkey);
-      if (value !== undefined) {
-        return interpolate(value, params);
-      }
-    }
-
-    if (locale !== config.defaultLocale) {
-      const fallbackData = cache.getResource(config.defaultLocale, namespace);
-      if (fallbackData) {
-        const value = resolveKey(fallbackData, subkey);
-        if (value !== undefined) {
-          return interpolate(value, params);
-        }
-      }
-    }
-
-    return undefined;
+    source.observe?.(locale, key);
+    return find(locale, key, params) ?? findInDefault(locale, key, params);
   }
 
   function hasKey(locale: string, key: string): boolean {
-    if (compiledRuntimeActive) {
-      return compiledHasKeyInMap(getCompiledLocaleMap(locale), key);
-    }
-
-    const namespace = inferNamespace(key);
-    const subkey = extractSubkey(key);
-    if (!subkey) return false;
-
-    const data = cache.getResource(locale, namespace);
-    if (!data) return false;
-    return resolveKey(data, subkey) !== undefined;
+    source.observe?.(locale, key);
+    return find(locale, key) !== undefined;
   }
 
   // -- Compiled-runtime overlays for getResource / getLoadedNamespaces --------
 
   function getResource(locale: string, namespace: string): NestedTranslations | undefined {
-    if (compiledRuntimeActive) {
-      const localeMap = compiledLocaleMaps.get(locale);
-      if (!localeMap) return undefined;
-      const prefix = `${namespace}.`;
-      const nested: NestedTranslations = {};
-      let found = false;
+    if (!compiledRuntimeActive) return cache.getResource(locale, namespace);
 
-      for (const [key, value] of localeMap.entries()) {
-        if (!key.startsWith(prefix)) continue;
-        found = true;
-        const parts = key.slice(prefix.length).split('.');
-        let current: NestedTranslations = nested;
-        for (let i = 0; i < parts.length - 1; i++) {
-          const part = parts[i];
-          const next = current[part];
-          if (!next || typeof next === 'string') {
-            current[part] = {};
-          }
-          current = current[part] as NestedTranslations;
-        }
-        current[parts[parts.length - 1]] = value;
+    const prefix = `${namespace}.`;
+    let nested: NestedTranslations | undefined;
+    for (const [key, value] of compiledLocaleMaps.get(locale) ?? []) {
+      if (!key.startsWith(prefix)) continue;
+      const path = key.slice(prefix.length).split('.');
+      const leaf = path.pop()!;
+      let current: NestedTranslations = nested ??= {};
+      for (const part of path) {
+        if (!current[part] || typeof current[part] === 'string') current[part] = {};
+        current = current[part];
       }
-
-      return found ? nested : undefined;
+      current[leaf] = value;
     }
-
-    return cache.getResource(locale, namespace);
+    return nested;
   }
 
   function getLoadedNamespaces(locale: string): string[] {
-    if (compiledRuntimeActive) {
-      const localeMap = compiledLocaleMaps.get(locale);
-      if (!localeMap) return [];
-      return [...new Set([...localeMap.keys()].map((key) => inferNamespace(key)))];
-    }
-
-    return cache.getLoadedNamespaces(locale);
+    if (!compiledRuntimeActive) return cache.getLoadedNamespaces(locale);
+    return [...new Set(Array.from(compiledLocaleMaps.get(locale)?.keys() ?? [], inferNamespace))];
   }
 
   function isNamespaceLoaded(locale: string, namespace: string): boolean {
-    if (compiledRuntimeActive) {
-      return getLoadedNamespaces(locale).includes(namespace);
-    }
-    return cache.isNamespaceLoaded(locale, namespace);
+    return compiledRuntimeActive
+      ? getLoadedNamespaces(locale).includes(namespace)
+      : cache.isNamespaceLoaded(locale, namespace);
   }
 
   function getCacheStats() {
-    if (compiledRuntimeActive) {
-      const totalLocales = compiledLocaleMaps.size;
-      const totalNamespaces = new Set(
-        [...compiledLocaleMaps.values()].flatMap((map) =>
-          [...map.keys()].map((key) => inferNamespace(key)),
-        ),
-      ).size;
-      const approxTotalBytes = [...compiledLocaleMaps.values()].reduce(
-        (sum, map) =>
-          sum + [...map.entries()].reduce((inner, [key, value]) => inner + key.length + value.length, 0),
-        0,
-      );
+    const stats = cache.getCacheStats();
+    if (!compiledRuntimeActive) return stats;
 
-      return {
-        totalLocales,
-        totalNamespaces,
-        approxTotalBytes,
-        pinnedNamespaces: 0,
-        loadedScopes: cache.getCacheStats().loadedScopes,
-        loadedDictionaries: cache.getCacheStats().loadedDictionaries,
-      };
-    }
-
-    return cache.getCacheStats();
+    const entries = [...compiledLocaleMaps.values()].flatMap((map) => [...map]);
+    return {
+      ...stats,
+      totalLocales: compiledLocaleMaps.size,
+      totalNamespaces: new Set(entries.map(([key]) => inferNamespace(key))).size,
+      approxTotalBytes: entries.reduce((sum, [key, value]) => sum + key.length + value.length, 0),
+      pinnedNamespaces: 0,
+    };
   }
 
   // -- Unload with compiled-map cleanup --------------------------------------
 
   function unloadLocale(locale: string): void {
-    if (compiledRuntimeActive) {
-      compiledLocaleMaps.delete(locale);
-    }
+    if (compiledRuntimeActive) compiledLocaleMaps.delete(locale);
     cache.unloadLocale(locale);
-    keyTracker.bumpEpoch();
+    keyTracker?.bumpEpoch();
   }
 
   function unloadNamespace(locale: string, namespace: string): void {
     if (compiledRuntimeActive) {
       const localeMap = compiledLocaleMaps.get(locale);
-      if (localeMap) {
-        for (const key of [...localeMap.keys()]) {
-          if (key === namespace || key.startsWith(`${namespace}.`)) {
-            localeMap.delete(key);
-          }
-        }
+      for (const key of localeMap?.keys() ?? []) {
+        if (key === namespace || key.startsWith(`${namespace}.`)) localeMap!.delete(key);
       }
     }
     cache.unloadNamespace(locale, namespace);
-    keyTracker.bumpEpoch();
+    keyTracker?.bumpEpoch();
   }
 
-  // -- changeLocale with compiled-map cleanup --------------------------------
+  // -- changeLocale ----------------------------------------------------------
 
   async function changeLocale(locale: string): Promise<void> {
-    if (compiledRuntimeActive) {
-      // Clear compiled data for the target locale so fresh modules are loaded
-      compiledLocaleMaps.delete(locale);
-    }
-    keyTracker.bumpEpoch();
+    keyTracker?.bumpEpoch();
     await localeManager.changeLocale(locale);
+    // Components have the new language by now, so the old one can go.
+    if (source.users.size > 0) cache.evictUnused(localeManager.getLocale());
   }
 
   // -- Public addResources with eviction ------------------------------------
@@ -561,58 +446,42 @@ export function createI18n(config: I18nConfig): I18nInstance {
     namespace: string,
     data: NestedTranslations,
   ): void {
-    cache.addResources(locale, namespace, data, {
-      source: 'manual',
-      pinned: false,
-    });
+    cache.addResources(locale, namespace, data);
     cache.evictUnused(localeManager.getLocale());
   }
 
   // -- Dictionary namespace helpers ------------------------------------------
 
   function getDictionaryNamespaces(): string[] {
-    if (!config.dictionaries) return [];
-    const seen = new Set<string>();
-    const result: string[] = [];
-    for (const dict of Object.values(config.dictionaries)) {
-      const patterns = [
-        ...(dict.keys ?? []),
-        ...((dict.include ?? []).map((pattern) => {
-          const namespacePart = pattern.split('.')[0];
-          return namespacePart.endsWith('*') ? namespacePart.slice(0, -1) : namespacePart;
-        })),
-      ];
-      for (const ns of patterns) {
-        if (!seen.has(ns)) {
-          seen.add(ns);
-          result.push(ns);
-        }
-      }
-    }
-    return result;
+    return [...new Set(Object.values(config.dictionaries ?? {}).flatMap((dict) => [
+      ...(dict.keys ?? []),
+      ...(dict.include ?? []).map((pattern) => inferNamespace(pattern).replace(/\*$/, '')),
+    ]))];
   }
 
-  // -- HMR wiring ------------------------------------------------------------
+  // -- Dev updates -----------------------------------------------------------
 
-  const hmrClient = getHmrClient();
+  // Written out here, not behind a helper: consumers' production builds
+  // replace these conditions with constants and drop the whole branch.
+  if (
+    (import.meta as ImportMeta & { hot?: HmrClient }).hot
+    || (typeof process !== 'undefined' && process.env?.NODE_ENV === 'test')
+  ) {
+    const onDevUpdate = createDevUpdateHandler(cache, () => {
+      const stagingCache = createCacheManager({ dictionaries: config.dictionaries });
+      return {
+        cache: stagingCache,
+        loader: createBundleLoader(frozenConfig, stagingCache, i18nBase, { devNamespaceMode, pinDictionaries }),
+      };
+    }, () => localeManager.getLocale());
 
-  const handleDevUpdate = (payload?: I18nDevUpdatePayload) => {
-    const affectedLocales = payload?.locales;
-    if (affectedLocales && affectedLocales.length > 0 && !affectedLocales.includes(localeManager.getLocale())) {
-      return;
+    getHmrClient()?.on?.(I18N_DEV_UPDATE_EVENT, onDevUpdate);
+    // Test-environment fallback: CustomEvent on window for HMR simulation
+    if (typeof process !== 'undefined' && process.env?.NODE_ENV === 'test' && typeof window !== 'undefined') {
+      window.addEventListener(I18N_DEV_UPDATE_EVENT, (event) => {
+        onDevUpdate((event as CustomEvent<I18nDevUpdatePayload | undefined>).detail);
+      });
     }
-
-    void localeManager.reloadResources(localeManager.getLocale());
-  };
-
-  hmrClient?.on?.(I18N_DEV_UPDATE_EVENT, handleDevUpdate);
-
-  // Test-environment fallback: CustomEvent on window for HMR simulation
-  if (typeof window !== 'undefined' && typeof process !== 'undefined' && process.env?.NODE_ENV === 'test') {
-    window.addEventListener(I18N_DEV_UPDATE_EVENT, (event: Event) => {
-      const customEvent = event as CustomEvent<I18nDevUpdatePayload | undefined>;
-      handleDevUpdate(customEvent.detail);
-    });
   }
 
   // -- Return I18nInstance ----------------------------------------------------
@@ -622,7 +491,7 @@ export function createI18n(config: I18nConfig): I18nInstance {
     translate,
     tryTranslate,
     hasKey,
-    loadNamespaces: (locale, namespaces) => loader.loadNamespaces(locale, namespaces),
+    loadNamespaces: loader.loadNamespaces,
     loadDictionary: (locale, name) => loader.loadDictionary(locale, name),
     loadAllDictionaries: (locale) => loader.loadAllDictionaries(locale),
     loadScope: (locale, scope, options) => {
@@ -638,39 +507,34 @@ export function createI18n(config: I18nConfig): I18nInstance {
     },
     addResources,
     markScopeLoaded: (locale, scope) => cache.markScopeLoaded(locale, scope),
-    markDictionaryLoaded: (locale, name) => cache.markDictionaryLoaded(locale, name),
+    markDictionaryLoaded: cache.markDictionaryLoaded,
     getResource,
     getLoadedNamespaces,
-    getLoadedScopes: (locale) => cache.getLoadedScopes(locale),
-    getLoadedDictionaries: (locale) => cache.getLoadedDictionaries(locale),
+    getLoadedScopes: cache.getLoadedScopes,
+    getLoadedDictionaries: cache.getLoadedDictionaries,
     isNamespaceLoaded,
-    isScopeLoaded: (locale, scope) => cache.isScopeLoaded(locale, scope),
+    isScopeLoaded: cache.isScopeLoaded,
     getCacheStats,
     unloadLocale,
     unloadNamespace,
     evictUnused: () => cache.evictUnused(localeManager.getLocale()),
     getDictionaryNamespaces,
-    getDictionaryNames: () => config.dictionaries ? Object.keys(config.dictionaries) : [],
-    getLocale: () => localeManager.getLocale(),
+    getDictionaryNames: () => Object.keys(config.dictionaries ?? {}),
+    getLocale: localeManager.getLocale,
     changeLocale,
-    onLocaleChange: (callback) => localeManager.onLocaleChange(callback),
-    onResourcesChange: (callback) => cache.onResourcesChange(callback),
-    getKeyUsage: () => keyTracker.getKeyUsage(),
-    getKeyUsageEpoch: () => keyTracker.getEpoch(),
-    resetKeyUsage: () => keyTracker.reset(),
-    getResidentKeyCount: (locale) => cache.getResidentKeyCount(locale),
-    addLoadingScope(scope: string) {
-      loadingScopes.add(scope);
-      activeScope = scope;
-    },
-    removeLoadingScope(scope: string) {
-      loadingScopes.delete(scope);
-    },
-    setActiveScope(scope: string | undefined) {
-      activeScope = scope;
-    },
+    onLocaleChange: localeManager.onLocaleChange,
+    onResourcesChange: cache.onResourcesChange,
+    getKeyUsage: () => keyTracker?.getKeyUsage() ?? [],
+    getKeyUsageEpoch: () => keyTracker?.getEpoch() ?? 0,
+    resetKeyUsage: () => keyTracker?.reset(),
+    getResidentKeyCount: cache.getResidentKeyCount,
+    addLoadingScope: (scope) => keyTracker?.addLoadingScope(scope),
+    removeLoadingScope: (scope) => keyTracker?.removeLoadingScope(scope),
+    setActiveScope: (scope) => keyTracker?.setActiveScope(scope),
     gate,
   };
+
+  registerLookupSource(instance, source);
 
   return instance;
 }

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import type { AliasConfig } from './import-resolver';
 import type { ExtractedKey } from './types';
 
 /**
@@ -14,11 +15,20 @@ import type { ExtractedKey } from './types';
  * artifacts surviving incremental rebuilds. Bumping to v2 means the next
  * load discards every v1 file unconditionally — equivalent to a one-time
  * `rm -rf .i18n/cache` on upgrade, no manual step required.
+ *
+ * v3: entries hold import specifiers as written instead of resolved paths,
+ * so a new, moved or re-aliased file is found without editing its importers.
  */
-export const CACHE_SCHEMA_VERSION = 2;
+export const CACHE_SCHEMA_VERSION = 3;
 
-/** Relative filename inside the configured cache directory. Encodes the schema version so a v2 build never accidentally loads a v1 file. */
-export const CACHE_FILE_NAME = 'extraction-v2.json';
+/** Relative filename inside the configured cache directory. Encodes the schema version so a v3 build never accidentally loads a v2 file. */
+export const CACHE_FILE_NAME = 'extraction-v3.json';
+
+/**
+ * The dev server's own cache file. A build decides from {@link CACHE_FILE_NAME}
+ * whether the previous one finished, so dev must not touch that file.
+ */
+export const DEV_CACHE_FILE_NAME = 'extraction-v3.dev.json';
 
 /**
  * Per-file extraction snapshot stored in the cache.
@@ -33,8 +43,10 @@ export interface CacheFileEntry {
   mtime: number;
   /** File size in bytes — a second signal beyond mtime for filesystems with 1s mtime resolution. */
   size: number;
-  /** Resolved absolute import paths from this file. */
+  /** Import specifiers as written in this file. */
   imports: string[];
+  /** Specifiers of `import('./literal')` calls, as written. */
+  dynamicImports: string[];
   /** Translation keys the extractor found in this file. */
   keys: ExtractedKey[];
   /** Scope strings declared via `useI18n(scope)` in this file. */
@@ -56,6 +68,7 @@ interface CacheHeader {
 
 interface CacheFile extends CacheHeader {
   files: Record<string, CacheFileEntry>;
+  aliases?: AliasConfig;
 }
 
 /**
@@ -75,6 +88,13 @@ export interface ExtractionCacheOptions {
   currentNodeVersion?: string;
   /** When true, emits cache hits/misses/invalidations to stderr. */
   debug?: boolean;
+  /**
+   * `'dev'` reads and writes {@link DEV_CACHE_FILE_NAME}, starting from the
+   * last build's cache when that file isn't usable yet.
+   */
+  variant?: 'dev';
+  /** Never read from or write to disk. */
+  memoryOnly?: boolean;
 }
 
 /**
@@ -98,12 +118,18 @@ export interface ExtractionCache {
   clear(): void;
   /** Number of cached entries. */
   size(): number;
+  /** Import aliases read from tsconfig by an earlier walk. */
+  getAliasConfig(): AliasConfig | undefined;
+  /** Remember the import aliases together with the files they came from. */
+  setAliasConfig(config: AliasConfig): void;
   /**
    * Persist the in-memory entries to disk as a single atomic write
    * (`writeFileSync` to a temp path, then `rename`). Creates the cache
    * directory if it doesn't exist yet.
    */
   persistToDisk(): void;
+  /** Whether anything changed since the cache was loaded or last persisted. */
+  hasChanges(): boolean;
 }
 
 /**
@@ -114,13 +140,27 @@ export interface ExtractionCache {
  */
 export function createExtractionCache(options: ExtractionCacheOptions): ExtractionCache {
   const nodeVersion = options.currentNodeVersion ?? process.version;
-  const filePath = path.join(options.dir, CACHE_FILE_NAME);
-  const entries = loadEntriesOrEmpty(filePath, {
-    pluginVersion: options.pluginVersion,
-    configHash: options.configHash,
-    nodeVersion,
-    debug: options.debug,
-  });
+  const filePath = path.join(
+    options.dir,
+    options.variant === 'dev' ? DEV_CACHE_FILE_NAME : CACHE_FILE_NAME,
+  );
+  const load = (file: string): CacheSnapshot => options.memoryOnly
+    ? { entries: new Map() }
+    : loadSnapshotOrEmpty(file, {
+      pluginVersion: options.pluginVersion,
+      configHash: options.configHash,
+      nodeVersion,
+      debug: options.debug,
+    });
+
+  let snapshot = load(filePath);
+  let changed = false;
+  if (options.variant === 'dev' && snapshot.entries.size === 0) {
+    snapshot = load(path.join(options.dir, CACHE_FILE_NAME));
+    changed = snapshot.entries.size > 0;
+  }
+  const { entries } = snapshot;
+  let { aliases } = snapshot;
 
   /**
    * Structured-format debug logger. Every line carries the PID and an
@@ -154,16 +194,19 @@ export function createExtractionCache(options: ExtractionCacheOptions): Extracti
 
     set(filePath, entry) {
       entries.set(filePath, entry);
+      changed = true;
     },
 
     invalidate(filePath) {
-      entries.delete(filePath);
+      if (entries.delete(filePath)) changed = true;
       debugLog('invalidate', { file: filePath });
     },
 
     clear() {
       const before = entries.size;
       entries.clear();
+      aliases = undefined;
+      changed = true;
       debugLog('clear', { droppedEntries: before });
     },
 
@@ -171,7 +214,21 @@ export function createExtractionCache(options: ExtractionCacheOptions): Extracti
       return entries.size;
     },
 
+    getAliasConfig() {
+      return aliases;
+    },
+
+    setAliasConfig(config) {
+      aliases = config;
+      changed = true;
+    },
+
+    hasChanges() {
+      return changed;
+    },
+
     persistToDisk() {
+      if (options.memoryOnly) return;
       const payload: CacheFile = {
         schemaVersion: CACHE_SCHEMA_VERSION,
         pluginVersion: options.pluginVersion,
@@ -179,6 +236,7 @@ export function createExtractionCache(options: ExtractionCacheOptions): Extracti
         nodeVersion,
         createdAt: new Date().toISOString(),
         files: Object.fromEntries(entries),
+        aliases,
       };
 
       try {
@@ -192,6 +250,7 @@ export function createExtractionCache(options: ExtractionCacheOptions): Extracti
       try {
         fs.writeFileSync(tmpPath, JSON.stringify(payload));
         fs.renameSync(tmpPath, filePath);
+        changed = false;
         // Re-stat after the rename so the logged mtime matches what
         // the next build's `detectStaleness` will see. Useful when a
         // racing process touches the file between rename and stat.
@@ -206,17 +265,23 @@ export function createExtractionCache(options: ExtractionCacheOptions): Extracti
   };
 }
 
+/** What a cache file holds once its header has been checked. */
+interface CacheSnapshot {
+  entries: Map<string, CacheFileEntry>;
+  aliases?: AliasConfig;
+}
+
 /**
- * Attempt to load + validate a cache file. Returns an empty `Map` on any of:
+ * Attempt to load + validate a cache file. Returns an empty snapshot on any of:
  * - missing file
  * - corrupt JSON
  * - schema/plugin/config/node-major mismatch
  */
-function loadEntriesOrEmpty(
+function loadSnapshotOrEmpty(
   filePath: string,
   context: { pluginVersion: string; configHash: string; nodeVersion: string; debug?: boolean },
-): Map<string, CacheFileEntry> {
-  const empty = new Map<string, CacheFileEntry>();
+): CacheSnapshot {
+  const empty: CacheSnapshot = { entries: new Map() };
 
   let raw: string;
   try {
@@ -235,7 +300,7 @@ function loadEntriesOrEmpty(
     return empty;
   }
 
-  function reject(reason: string): Map<string, CacheFileEntry> {
+  function reject(reason: string): CacheSnapshot {
     if (context.debug) {
       console.warn(`[i18n-cache pid=${process.pid} ${new Date().toISOString()}] load-rejected reason=${reason} file=${filePath}`);
     }
@@ -251,13 +316,13 @@ function loadEntriesOrEmpty(
 
   if (!parsed.files || typeof parsed.files !== 'object') return reject('no-files');
 
-  const map = new Map<string, CacheFileEntry>();
+  const entries = new Map<string, CacheFileEntry>();
   for (const [key, value] of Object.entries(parsed.files)) {
     if (value && typeof value === 'object') {
-      map.set(key, value as CacheFileEntry);
+      entries.set(key, value as CacheFileEntry);
     }
   }
-  return map;
+  return { entries, aliases: parsed.aliases };
 }
 
 /**

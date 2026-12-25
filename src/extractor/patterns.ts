@@ -1,11 +1,25 @@
-import ts from 'typescript';
-import { getStringValue, getStaticPrefix } from './ast-utils';
+import type ts from 'typescript';
+import { getStaticParts, getStaticPrefix, getStringValue, unwrapExpression } from './ast-utils';
+import { loadTypeScript } from './lazy-typescript';
 import type { ExtractionOptions, ExtractedKey } from './types';
 
 const DEFAULT_KEY_FIELDS = ['labelKey', 'titleKey', 'translationKey'];
 
 /** Function names recognized as translation calls even when not traced to useI18n(). */
 const TRANSLATION_CALLEE_NAMES = new Set(['t', 'get']);
+
+/**
+ * Translator methods `useI18n()` returns whose first argument is a key, and
+ * whether the call copes with that key being absent.
+ */
+const HOOK_METHODS = new Map<string, { optional: boolean }>([
+  ['t', { optional: false }],
+  ['get', { optional: false }],
+  ['require', { optional: false }],
+  ['tryGet', { optional: true }],
+  ['has', { optional: true }],
+  ['exists', { optional: true }],
+]);
 
 function getKeyFields(options: ExtractionOptions): Set<string> {
   if (!options.keyFields || options.keyFields.length === 0) {
@@ -16,6 +30,7 @@ function getKeyFields(options: ExtractionOptions): Set<string> {
 const PACKAGE_NAMES = new Set([
   'vite-bundled-i18n',
   'vite-bundled-i18n/react',
+  'vite-bundled-i18n/vue',
   'vite-i18n-manager',
   'vite-i18n-manager/react',
 ]);
@@ -44,6 +59,7 @@ function isOurPackage(specifier: string, hookSources?: string[]): boolean {
 function isUseI18nPackage(specifier: string, hookSources?: string[]): boolean {
   return (
     specifier === 'vite-bundled-i18n/react' ||
+    specifier === 'vite-bundled-i18n/vue' ||
     specifier === 'vite-i18n-manager/react' ||
     specifier.includes('/react/useI18n') ||
     matchesHookSource(specifier, hookSources)
@@ -76,6 +92,7 @@ function isGlobalTPackage(specifier: string): boolean {
  * - t(key, params, fallback) where params is an object literal and fallback is a string literal
  */
 function extractFallback(args: ts.NodeArray<ts.Expression>): string | undefined {
+  const ts = loadTypeScript();
   if (args.length >= 2) {
     const second = args[1];
     // t(key, fallbackString)
@@ -102,17 +119,19 @@ export function findTranslationCalls(
   sourceFile: ts.SourceFile,
   options: ExtractionOptions,
 ): ExtractedKey[] {
+  const ts = loadTypeScript();
   const results: ExtractedKey[] = [];
   const seenStaticFieldKeys = new Set<string>();
 
-  // Track which local identifiers map to our global `t`
-  // key = local name, value = 'global' | 'useI18n'
-  const trackedNames = new Map<string, 'global' | 'useI18n'>();
+  // Local names bound to one of our translators: the global `t`, or a method
+  // destructured from `useI18n()`.
+  const trackedNames = new Map<string, { optional: boolean }>();
 
   // Set of local names bound to our `useI18n` import
   const useI18nNames = new Set<string>();
   const i18nKeyNames = new Set<string>();
-  const literalConstants = new Map<string, string>();
+  /** Constants that hold one of a few known keys: name → possible values. */
+  const literalConstants = new Map<string, string[]>();
   /** Tracks `as const` objects and string enums: varName → (propName → stringValue) */
   const constObjectMaps = new Map<string, Map<string, string>>();
 
@@ -134,7 +153,7 @@ export function findTranslationCalls(
 
       if (importedName === 't' && isGlobalTPackage(specifier)) {
         if (options.scope !== 'scoped') {
-          trackedNames.set(localName, 'global');
+          trackedNames.set(localName, { optional: false });
         }
       }
 
@@ -154,8 +173,11 @@ export function findTranslationCalls(
     if (ts.isVariableStatement(node)) {
       for (const decl of node.declarationList.declarations) {
         if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
-        if (!ts.isAsExpression(decl.initializer)) continue;
-        const init = decl.initializer.expression;
+        // `as const`, alone or combined with `satisfies`
+        const isAsserted = ts.isAsExpression(decl.initializer)
+          || (ts.isSatisfiesExpression(decl.initializer) && ts.isAsExpression(decl.initializer.expression));
+        if (!isAsserted) continue;
+        const init = unwrapExpression(decl.initializer);
         if (!ts.isObjectLiteralExpression(init)) continue;
 
         const entries = new Map<string, string>();
@@ -202,11 +224,16 @@ export function findTranslationCalls(
   // Pass 2: Walk entire AST to find useI18n destructuring and t() calls
   const keyFields = getKeyFields(options);
 
+  /** Keys an expression without branches can produce, or undefined if unknown. */
   function resolveStaticKeys(keyArg: ts.Expression): string[] | undefined {
-    const direct = getStringValue(keyArg)
-      ?? (ts.isIdentifier(keyArg) ? literalConstants.get(keyArg.text) : undefined);
-    if (direct !== undefined) {
-      return [direct];
+    const text = getStringValue(keyArg);
+    if (text !== undefined) return [text];
+    // `'cart.' + 'title'`: nothing unknown in between
+    const parts = getStaticParts(keyArg);
+    if (parts?.length === 1) return parts;
+
+    if (ts.isIdentifier(keyArg)) {
+      return literalConstants.get(keyArg.text);
     }
 
     if (ts.isPropertyAccessExpression(keyArg) && ts.isIdentifier(keyArg.expression)) {
@@ -233,19 +260,65 @@ export function findTranslationCalls(
     return undefined;
   }
 
-  function pushStaticKeys(
-    keys: readonly string[],
-    line: number,
-    character: number,
-    fallback?: string,
+  /**
+   * Every key an expression can produce. Follows both sides of `a ? b : c`,
+   * `a ?? b` and `a || b`; the parts that can't be resolved end up in
+   * `unknown`.
+   */
+  function resolveKeys(
+    expression: ts.Expression,
+    into: { keys: string[]; unknown: ts.Expression[] } = { keys: [], unknown: [] },
+  ): { keys: string[]; unknown: ts.Expression[] } {
+    const node = unwrapExpression(expression);
+
+    if (ts.isConditionalExpression(node)) {
+      resolveKeys(node.whenTrue, into);
+      resolveKeys(node.whenFalse, into);
+      return into;
+    }
+
+    if (
+      ts.isBinaryExpression(node)
+      && (node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
+        || node.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+    ) {
+      resolveKeys(node.left, into);
+      resolveKeys(node.right, into);
+      return into;
+    }
+
+    const keys = resolveStaticKeys(node);
+    if (keys) into.keys.push(...keys);
+    else into.unknown.push(node);
+    return into;
+  }
+
+  function positionOf(node: ts.Node): { line: number; column: number } {
+    const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart());
+    return { line: line + 1, column: character };
+  }
+
+  /** Records the key argument of a translator call, known and unknown parts. */
+  function pushCall(
+    node: ts.CallExpression,
+    details: { fallback?: string; optional?: boolean },
   ): void {
+    const { keys, unknown } = resolveKeys(node.arguments[0]);
+    const position = positionOf(node);
+    const optional = details.optional ? { optional: true } : undefined;
+
     for (const key of keys) {
+      results.push({ key, fallback: details.fallback, dynamic: false, ...position, ...optional });
+    }
+    for (const expression of unknown) {
+      const prefix = getStaticPrefix(expression);
       results.push({
-        key,
-        fallback,
-        dynamic: false,
-        line: line + 1,
-        column: character,
+        key: prefix ? `${prefix}.*` : '*',
+        dynamic: true,
+        staticPrefix: prefix,
+        ...(prefix ? { staticParts: getStaticParts(expression) } : undefined),
+        ...position,
+        ...optional,
       });
     }
   }
@@ -254,10 +327,10 @@ export function findTranslationCalls(
     if (
       ts.isVariableDeclaration(node) &&
       ts.isIdentifier(node.name) &&
-      node.initializer &&
-      getStringValue(node.initializer) !== undefined
+      node.initializer
     ) {
-      literalConstants.set(node.name.text, getStringValue(node.initializer)!);
+      const { keys, unknown } = resolveKeys(node.initializer);
+      if (unknown.length === 0) literalConstants.set(node.name.text, keys);
     }
 
     // Look for: const { t } = useI18n(...)  or  const { t: alias } = useI18n(...)
@@ -278,10 +351,8 @@ export function findTranslationCalls(
             : undefined
           : element.name.text;
 
-        if (propName === 't') {
-          const localName = element.name.text;
-          trackedNames.set(localName, 'useI18n');
-        }
+        const method = propName === undefined ? undefined : HOOK_METHODS.get(propName);
+        if (method) trackedNames.set(element.name.text, method);
       }
     }
 
@@ -289,54 +360,14 @@ export function findTranslationCalls(
     if (
       ts.isCallExpression(node) &&
       ts.isIdentifier(node.expression) &&
-      trackedNames.has(node.expression.text)
-    ) {
-      const args = node.arguments;
-      if (args.length === 0) {
-        ts.forEachChild(node, visit);
-        return;
-      }
-
-      const keyArg = args[0];
-      const staticKeys = resolveStaticKeys(keyArg);
-      const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart());
-
-      if (staticKeys !== undefined) {
-        pushStaticKeys(staticKeys, line, character, extractFallback(args));
-      } else {
-        // Dynamic key
-        const prefix = getStaticPrefix(keyArg);
-        results.push({
-          key: prefix ? `${prefix}.*` : '*',
-          dynamic: true,
-          staticPrefix: prefix || undefined,
-          line: line + 1,
-          column: character,
-        });
-      }
-    }
-
-    if (
-      ts.isCallExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      i18nKeyNames.has(node.expression.text) &&
       node.arguments.length > 0
     ) {
-      const keyArg = node.arguments[0];
-      const staticKeys = resolveStaticKeys(keyArg);
-      const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart());
-
-      if (staticKeys !== undefined) {
-        pushStaticKeys(staticKeys, line, character);
-      } else {
-        const prefix = getStaticPrefix(keyArg);
-        results.push({
-          key: prefix ? `${prefix}.*` : '*',
-          dynamic: true,
-          staticPrefix: prefix || undefined,
-          line: line + 1,
-          column: character,
-        });
+      const tracked = trackedNames.get(node.expression.text);
+      if (tracked) {
+        pushCall(node, { fallback: extractFallback(node.arguments), optional: tracked.optional });
+      }
+      if (i18nKeyNames.has(node.expression.text)) {
+        pushCall(node, {});
       }
     }
 
@@ -351,16 +382,12 @@ export function findTranslationCalls(
       TRANSLATION_CALLEE_NAMES.has(node.expression.text) &&
       node.arguments.length > 0
     ) {
-      const keyArg = node.arguments[0];
-      const staticKeys = resolveStaticKeys(keyArg);
       // Only extract if it looks like a dotted translation key (has at least one dot)
-      if (staticKeys !== undefined) {
-        const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart());
-        pushStaticKeys(
-          staticKeys.filter((key) => key.includes('.')),
-          line,
-          character,
-        );
+      const position = positionOf(node);
+      for (const key of resolveKeys(node.arguments[0]).keys) {
+        if (key.includes('.')) {
+          results.push({ key, fallback: undefined, dynamic: false, ...position });
+        }
       }
     }
 
@@ -369,17 +396,11 @@ export function findTranslationCalls(
       ((ts.isIdentifier(node.name) && keyFields.has(node.name.text))
         || (ts.isStringLiteral(node.name) && keyFields.has(node.name.text)))
     ) {
-      const staticKey = getStringValue(node.initializer)
-        ?? (ts.isIdentifier(node.initializer) ? literalConstants.get(node.initializer.text) : undefined);
-      if (staticKey !== undefined && !seenStaticFieldKeys.has(staticKey)) {
-        const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart());
-        seenStaticFieldKeys.add(staticKey);
-        results.push({
-          key: staticKey,
-          dynamic: false,
-          line: line + 1,
-          column: character,
-        });
+      const position = positionOf(node);
+      for (const key of resolveKeys(node.initializer).keys) {
+        if (seenStaticFieldKeys.has(key)) continue;
+        seenStaticFieldKeys.add(key);
+        results.push({ key, dynamic: false, ...position });
       }
     }
 
@@ -397,6 +418,7 @@ export function findTranslationCalls(
  * @param hookSources - Additional module specifiers that export `useI18n`.
  */
 export function extractScopes(sourceFile: ts.SourceFile, hookSources?: string[]): string[] {
+  const ts = loadTypeScript();
   const scopes: string[] = [];
 
   // First check that useI18n is actually imported from our package

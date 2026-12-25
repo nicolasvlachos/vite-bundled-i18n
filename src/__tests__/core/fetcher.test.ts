@@ -1,5 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { fetchNamespace, fetchBundle, buildLoadPath, buildBundlePath } from '../../core/fetcher';
+import {
+  fetchNamespace,
+  fetchBundle,
+  fetchBundleFromUrl,
+  buildLoadPath,
+  buildBundlePath,
+} from '../../core/fetcher';
 
 describe('buildLoadPath', () => {
   it('builds a path from localesDir, locale, and namespace', () => {
@@ -163,5 +169,77 @@ describe('fetchBundle', () => {
     await expect(fetchBundle('/__i18n', 'en', 'missing')).rejects.toThrow(
       'Failed to load translation bundle',
     );
+  });
+});
+
+describe('retrying transient failures', () => {
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    globalThis.fetch = vi.fn();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    globalThis.fetch = originalFetch;
+  });
+
+  const okResponse = { ok: true, status: 200, json: () => Promise.resolve({ shared: { ok: 'OK' } }) } as Response;
+  const errorResponse = (status: number) => ({ ok: false, status, statusText: 'Error' }) as Response;
+
+  async function settle<T>(promise: Promise<T>): Promise<PromiseSettledResult<T>> {
+    const settled = Promise.allSettled([promise]);
+    await vi.runAllTimersAsync();
+    return (await settled)[0];
+  }
+
+  it('recovers from a dropped connection', async () => {
+    vi.mocked(globalThis.fetch)
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(okResponse);
+
+    const result = await settle(fetchBundleFromUrl('/__i18n/en/products.json'));
+
+    expect(result).toEqual({ status: 'fulfilled', value: { shared: { ok: 'OK' } } });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('recovers from a temporary gateway error', async () => {
+    vi.mocked(globalThis.fetch)
+      .mockResolvedValueOnce(errorResponse(503))
+      .mockResolvedValueOnce(okResponse);
+
+    const result = await settle(fetchBundleFromUrl('/__i18n/en/products.json'));
+
+    expect(result.status).toBe('fulfilled');
+  });
+
+  it('gives up after two retries and rejects with the network error', async () => {
+    vi.mocked(globalThis.fetch).mockRejectedValue(new TypeError('Failed to fetch'));
+
+    const result = await settle(fetchBundleFromUrl('/__i18n/en/products.json'));
+
+    expect(result.status).toBe('rejected');
+    expect((result as PromiseRejectedResult).reason.message).toBe('Failed to fetch');
+    expect(globalThis.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not retry a missing file', async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValue(errorResponse(404));
+
+    const result = await settle(fetchBundleFromUrl('/__i18n/en/products.json'));
+
+    expect(result.status).toBe('rejected');
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry a URL that can never be fetched', async () => {
+    const invalidUrl = new TypeError('Failed to parse URL', { cause: { code: 'ERR_INVALID_URL' } });
+    vi.mocked(globalThis.fetch).mockRejectedValue(invalidUrl);
+
+    await settle(fetchBundleFromUrl('/__i18n/en/products.json'));
+
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
 });

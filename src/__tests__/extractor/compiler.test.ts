@@ -88,6 +88,17 @@ describe('generateCompiledModule', () => {
     const output = generateCompiledModule(entries);
     expect(output).toContain("It\\'s a test");
   });
+
+  it('writes a module that evaluates back to values with line breaks', () => {
+    const entries = new Map([
+      ['mail.body', 'Hello,\nyour order shipped.\r\nThanks'],
+      ['mail.separators', 'a\u2028b\u2029c'],
+      ['mail.escaped', "back\\slash n: \\n 'quoted'"],
+    ]);
+    const source = generateCompiledModule(entries).replace('export default m;', 'return m;');
+    const evaluated = new Function(source)() as Map<string, string>;
+    expect([...evaluated]).toEqual([...entries]);
+  });
 });
 
 describe('compileAll', () => {
