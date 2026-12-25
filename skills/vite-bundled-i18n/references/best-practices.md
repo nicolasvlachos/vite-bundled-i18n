@@ -78,7 +78,7 @@ bundling: {
 }
 ```
 
-Strict extraction always writes `strict-extraction-report.json` under the generated output directory. Prefer parsing that file in CI over scraping console output.
+Strict extraction always writes `strict-extraction-report.json` under the generated output directory, or to `reportPath` if set. Prefer parsing that file in CI over scraping console output.
 
 ## Cross-Namespace Text
 
@@ -118,6 +118,7 @@ Recommended adoption path:
 
 - Use `createTestI18n()` and `I18nTestProvider` instead of booting the real Vite plugin in component tests.
 - Seed only the resources needed by the component under test.
+- Scopes count as loaded: `useI18n('products.show')` is `ready` on the first render, without a request. For a loading state, use `vi.spyOn(i18n, 'isScopeLoaded').mockReturnValue(false)`.
 - Use `passthroughMissing: false` for tests that should catch incomplete fixtures.
 - For integration/e2e, assert that built `__i18n` assets exist and that a page with a non-dictionary scope loads its page text.
 

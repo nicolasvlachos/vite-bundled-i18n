@@ -9,12 +9,28 @@
  *
  * Not recommended for production. The point is deterministic tests.
  */
-import { createElement, type ReactElement, type ReactNode } from 'react';
+/* eslint-disable @typescript-eslint/ban-ts-comment --
+   The comments below end up in the published types, where one of the two
+   packages is usually missing. Here both exist, so `@ts-expect-error` fails. */
+/** @ts-ignore -- React may not be installed */
+import type { ReactElement, ReactNode } from 'react';
+/** @ts-ignore -- Vue may not be installed */
 import type { Plugin as VuePlugin } from 'vue';
+/* eslint-enable @typescript-eslint/ban-ts-comment */
 import { createI18n } from './core/createI18n';
-import { I18nContext } from './react/context';
-import { createI18nPlugin } from './vue';
+import { createI18nPlugin } from './vue-plugin';
 import type { I18nInstance, NestedTranslations } from './core/types';
+
+/**
+ * Renders `I18nTestProvider`. React is loaded this way because a normal import
+ * would keep apps that only have Vue from using this module at all.
+ */
+const renderProvider = await Promise.all([import('react'), import('./react/context')]).then(
+  ([{ createElement }, { I18nContext }]) =>
+    (instance: I18nInstance, children: ReactNode): ReactElement =>
+      createElement(I18nContext.Provider, { value: { instance, dictsReady: true } }, children),
+  (error: unknown) => (): never => { throw error; },
+);
 
 export interface CreateTestI18nOptions {
   /**
@@ -48,6 +64,10 @@ export interface CreateTestI18nOptions {
  * Seed translations are installed via `addResources`. No fetches happen.
  * The readiness gate starts (and stays) at `ready: true` — `GateBoundary`
  * / `useGate` consumers render immediately.
+ *
+ * Every scope counts as loaded, also one without seeded translations, so
+ * `useI18n('products.show')` is `ready` on the first render. To test a loading
+ * state, make `isScopeLoaded` return `false`.
  */
 export function createTestI18n(options: CreateTestI18nOptions): I18nInstance {
   const locale = options.locale ?? 'en';
@@ -64,6 +84,21 @@ export function createTestI18n(options: CreateTestI18nOptions): I18nInstance {
   for (const [namespace, data] of Object.entries(options.translations)) {
     instance.addResources(locale, namespace, data);
   }
+
+  /** The scopes a test or its components asked for, by locale. */
+  const scopes = new Map<string, Set<string>>();
+  const addScope = (loc: string, scope: string) => {
+    scopes.set(loc, (scopes.get(loc) ?? new Set()).add(scope));
+  };
+  // The real instance never hears about scopes. It would load the ones it
+  // knows again when the language changes.
+  Object.assign(instance, {
+    isScopeLoaded: () => true,
+    getLoadedScopes: (loc) => [...(scopes.get(loc) ?? [])].sort(),
+    markScopeLoaded: addScope,
+    loadScope: async (loc, scope) => addScope(loc, scope),
+    loadNamespaces: async () => {},
+  } satisfies Partial<I18nInstance>);
 
   if (options.passthroughMissing === false) {
     const original = instance.translate;
@@ -104,11 +139,7 @@ export function I18nTestProvider(props: {
   instance: I18nInstance;
   children: ReactNode;
 }): ReactElement {
-  return createElement(
-    I18nContext.Provider,
-    { value: { instance: props.instance, dictsReady: true } },
-    props.children,
-  );
+  return renderProvider(props.instance, props.children);
 }
 
 /**

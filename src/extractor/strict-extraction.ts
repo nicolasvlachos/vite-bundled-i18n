@@ -59,7 +59,10 @@ export type StrictExtractionConfig =
   | (StrictExtractionChecks & {
     /** Default severity applied to any check left undefined. Default: `'warn'`. */
     mode?: StrictCheckMode;
-    /** Where to write the structured JSON report. Default: `<generatedOutDir>/strict-extraction-report.json`. */
+    /**
+     * Where to write the structured JSON report. Relative to the project root.
+     * Default: `<generatedOutDir>/strict-extraction-report.json`.
+     */
     reportPath?: string;
   });
 

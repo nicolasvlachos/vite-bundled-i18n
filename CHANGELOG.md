@@ -35,6 +35,10 @@ This project follows semantic versioning where possible.
 - When language switches overlap, the last one wins, not the slowest.
 - Translation requests are retried twice after network errors and 408, 429, 502, 503 or 504 responses.
 - Vue templates that only use `t()` update when translations arrive.
+- `vite-bundled-i18n/testing` can be imported with only React or only Vue installed. It failed unless both were.
+- `createTestI18n()`: a component with its own scope, such as `useI18n('products.show')`, is `ready` on the first render. It requested the scope and stayed on its loading state.
+- `vite-bundled-i18n/testing` comes with its type definitions. Importing it failed in strict TypeScript projects.
+- `strictExtraction.reportPath` is used. The report always went to `.i18n/` before.
 
 ### Documentation
 
@@ -44,6 +48,8 @@ This project follows semantic versioning where possible.
 
 - No changes to the public API, generated URLs or option defaults. Bundles gain the keys that were missing before (see Fixed); apart from that, emitted bytes are the same.
 - `scriptTag` no longer sets `window.__I18N_RESOURCES__` by itself. The package does when it is imported in the browser, so code that imports it first can read the global as before. An inline script right after the tag can't.
+- `vite-bundled-i18n/testing` uses top-level await, so `require()` can no longer load it. Use `import`.
+- A `createTestI18n()` instance never makes requests, so `loadScope` and `loadNamespaces` no longer reach a mocked `fetch`. Tests of loading states can make `isScopeLoaded` return `false`, or use `createI18n()`.
 - The extraction cache format changed (`extraction-v3.json`). The first run after upgrading rebuilds it.
 
 ## 0.8.0 - 2026-12-05

@@ -4,15 +4,12 @@ import {
   shallowRef,
   onMounted,
   onUnmounted,
-  type Plugin,
-  type InjectionKey,
   type Ref,
 } from 'vue';
 import { createTranslationSubscription } from './core/translation-subscription';
 import { resolveArgs } from './core/args';
-import { hydrate, takeServerData } from './core/server-data';
+import { I18N_INJECTION_KEY } from './vue-plugin';
 import type {
-  I18nInstance,
   TFunction,
   TryTFunction,
   RequireTFunction,
@@ -20,22 +17,7 @@ import type {
   Translations,
 } from './core/types';
 
-const I18N_INJECTION_KEY: InjectionKey<I18nInstance> = Symbol('vite-bundled-i18n');
-
-/**
- * Creates a Vue plugin that provides the i18n instance to all components.
- */
-export function createI18nPlugin(instance: I18nInstance): Plugin {
-  return {
-    install(app) {
-      // Auto-hydrate from the server's data in the page
-      const serverData = takeServerData();
-      if (serverData) hydrate(instance, serverData);
-
-      app.provide(I18N_INJECTION_KEY, instance);
-    },
-  };
-}
+export { createI18nPlugin } from './vue-plugin';
 
 export interface UseI18nReturn {
   t: TFunction;

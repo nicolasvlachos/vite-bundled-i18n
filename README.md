@@ -675,6 +675,7 @@ defineI18nConfig({
       missingKeys: 'error',        // t('foo.bar') references a missing locale key
       unusedKeys: 'off',           // locale key never referenced (noise on bootstrap)
       orphanDynamic: 'warn',       // dynamicKeys entry matches no route or dictionary
+      // reportPath: 'reports/i18n.json', // default: .i18n/strict-extraction-report.json
     },
   },
 })
@@ -714,6 +715,12 @@ Options:
 - `defaultLocale` — default: same as `locale`
 - `supportedLocales` — default: `[locale]`
 - `passthroughMissing` — default `true`. Set `false` to have missing keys throw, turning "I forgot to seed" into a hard test failure instead of a silent key-as-value.
+
+Every scope counts as loaded, so a component that calls `useI18n('products.show')` is `ready` on the first render, and changing the language makes no request either. To test a loading state, override that:
+
+```ts
+vi.spyOn(i18n, 'isScopeLoaded').mockReturnValue(false)
+```
 
 Vue equivalent:
 

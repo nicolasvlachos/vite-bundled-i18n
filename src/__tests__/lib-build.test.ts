@@ -43,6 +43,66 @@ describe('the published build', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it('has types for everything that can be imported', () => {
+    const installed = path.join(dir, 'node_modules/vite-bundled-i18n');
+    const { status, stdout } = spawnSync(process.execPath, [
+      path.join(root, 'node_modules/typescript/bin/tsc'),
+      '-p', path.join(root, 'tsconfig.types.json'),
+      '--outDir', path.join(installed, 'dist'),
+    ], { encoding: 'utf8' });
+    expect({ status, stdout }).toEqual({ status: 0, stdout: '' });
+
+    const { exports } = JSON.parse(fs.readFileSync(path.join(installed, 'package.json'), 'utf8')) as {
+      exports: Record<string, { types: string }>;
+    };
+    const untyped = Object.keys(exports).filter((entry) => !fs.existsSync(path.join(installed, exports[entry].types)));
+    expect(untyped).toEqual([]);
+  }, 60_000);
+
+  // Both are optional peer dependencies, and few apps have both.
+  it.each([
+    ['React', ['react', 'react-dom'], `
+      import { createElement } from 'react';
+      import { renderToStaticMarkup } from 'react-dom/server';
+      import { useI18n } from 'vite-bundled-i18n/react';
+      import { createTestI18n, I18nTestProvider } from 'vite-bundled-i18n/testing';
+      const instance = createTestI18n({ translations: { cart: { title: 'Your cart' } } });
+      const Title = () => { const { t, ready } = useI18n('cart'); return createElement('h1', null, ready ? t('cart.title') : 'Loading'); };
+      console.log(renderToStaticMarkup(createElement(I18nTestProvider, { instance }, createElement(Title))));
+    `],
+    ['Vue', ['vue'], `
+      import { createSSRApp, h } from 'vue';
+      import { renderToString } from 'vue/server-renderer';
+      import { useI18n } from 'vite-bundled-i18n/vue';
+      import { createTestI18n, createI18nTestPlugin } from 'vite-bundled-i18n/testing';
+      const instance = createTestI18n({ translations: { cart: { title: 'Your cart' } } });
+      const app = createSSRApp({ setup: () => { const { t, ready } = useI18n('cart'); return () => h('h1', ready.value ? t('cart.title') : 'Loading'); } });
+      console.log(await renderToString(app.use(createI18nTestPlugin(instance))));
+    `],
+  ])('has test helpers that work with only %s installed', async (framework, packages, code) => {
+    const app = path.join(dir, `only-${framework}`);
+    fs.cpSync(path.join(dir, 'node_modules/vite-bundled-i18n'), path.join(app, 'node_modules/vite-bundled-i18n'), { recursive: true });
+    for (const name of packages) {
+      fs.symlinkSync(path.join(root, 'node_modules', name), path.join(app, 'node_modules', name));
+    }
+    fs.writeFileSync(path.join(app, 'test.mjs'), code);
+    // Vitest leaves loading the package to Node. In other places Vite bundles it.
+    const warnings: string[] = [];
+    await build({
+      root: app,
+      configFile: false,
+      customLogger: { ...createLogger('silent'), warn: (message) => { warnings.push(message); } },
+      ssr: { noExternal: true },
+      build: { ssr: true, rollupOptions: { input: path.join(app, 'test.mjs'), output: { entryFileNames: 'bundled.mjs' } } },
+    });
+    expect(warnings).toEqual([]);
+
+    for (const file of ['test.mjs', 'dist/bundled.mjs']) {
+      const { stdout, stderr } = spawnSync(process.execPath, [file], { cwd: app, encoding: 'utf8' });
+      expect({ file, stdout, stderr }).toEqual({ file, stdout: '<h1>Your cart</h1>\n', stderr: '' });
+    }
+  });
+
   // Vite replaces `import.meta.hot` with undefined in builds. In this one it
   // has to stay: it is the consumer's dev server that provides it.
   it.each([

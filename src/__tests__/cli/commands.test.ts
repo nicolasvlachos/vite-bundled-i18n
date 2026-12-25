@@ -167,6 +167,19 @@ describe('report', () => {
   });
 });
 
+describe('strict-extraction report', () => {
+  it('goes to the output directory by default', () => {
+    analyze(makeConfig());
+    expect(fs.existsSync(path.join(tmpDir, '.i18n/strict-extraction-report.json'))).toBe(true);
+  });
+
+  it('goes to `reportPath`, relative to the project root', () => {
+    analyze(makeConfig({ strictExtraction: { mode: 'off', reportPath: 'reports/i18n.json' } }));
+    expect(JSON.parse(fs.readFileSync(path.join(tmpDir, 'reports/i18n.json'), 'utf-8'))).toHaveProperty('findings');
+    expect(fs.existsSync(path.join(tmpDir, '.i18n/strict-extraction-report.json'))).toBe(false);
+  });
+});
+
 describe('build', () => {
   it('writes scope-map.json with page scopes and dictionaries', () => {
     const config = makeConfig({

@@ -1,4 +1,6 @@
-import { createContext } from 'react';
+// `testing.ts` loads this file in apps without React too. There Vite replaces
+// React with an empty object, and importing a name from that fails the build.
+import React from 'react';
 import type { I18nInstance } from '../core/types';
 
 /**
@@ -20,4 +22,4 @@ export interface I18nContextValue {
  * The default value is `null` — using `useI18n` outside of a provider
  * will throw a descriptive error.
  */
-export const I18nContext = createContext<I18nContextValue | null>(null);
+export const I18nContext = React.createContext<I18nContextValue | null>(null);

@@ -22,6 +22,7 @@ import { PLUGIN_VERSION } from '../plugin/version';
 import { buildScopeMap } from '../extractor/scope-map';
 import { applyDynamicKeys } from '../extractor/dynamic-keys';
 import {
+  resolveStrictExtractionConfig,
   runStrictExtraction,
   writeStrictExtractionReport,
   assertNoStrictExtractionErrors,
@@ -196,7 +197,8 @@ function runWalker(config: CliConfig, cache?: ExtractionCache): ProjectAnalysis 
     legacyStrictScopeRegistration: config.strictScopeRegistration,
     defaultReportPath,
   });
-  writeStrictExtractionReport(defaultReportPath, strictReport);
+  const { reportPath } = resolveStrictExtractionConfig(config.strictExtraction, { defaultReportPath });
+  writeStrictExtractionReport(path.resolve(rootDir, reportPath), strictReport);
   for (const finding of strictReport.findings) {
     if (finding.severity === 'warn') {
       console.warn(`[vite-bundled-i18n strictExtraction/${finding.check}] ${finding.message}`);

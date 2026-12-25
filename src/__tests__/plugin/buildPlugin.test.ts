@@ -288,6 +288,30 @@ describe('emitI18nBuildArtifacts', () => {
     expect(bundle.status.failed).toBeUndefined();
   });
 
+  it('writes the strict-extraction report to `reportPath`, relative to the project root', () => {
+    const emit = (reportPath: string) => emitI18nBuildArtifacts({
+      rootDir: tmpDir,
+      viteOutDir: path.join(tmpDir, 'dist'),
+      sharedConfig: {
+        localesDir: 'locales',
+        bundling: { strictExtraction: { mode: 'off', scopeRegistration: 'error', reportPath } },
+      },
+      buildConfig: { pages: ['src/pages/**/*.tsx'], locales: ['en'], defaultLocale: 'en' },
+    });
+    const absolute = path.join(tmpDir, 'elsewhere/report.json');
+
+    emit('reports/i18n.json');
+    emit(absolute);
+
+    for (const file of [path.join(tmpDir, 'reports/i18n.json'), absolute]) {
+      expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toMatchObject({
+        resolvedChecks: { scopeRegistration: 'error', missingKeys: 'off' },
+        findings: [],
+      });
+    }
+    expect(fs.existsSync(path.join(tmpDir, '.i18n/strict-extraction-report.json'))).toBe(false);
+  });
+
   it('honors a custom pageIdentifier', () => {
     emitI18nBuildArtifacts({
       rootDir: tmpDir,

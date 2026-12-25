@@ -23,6 +23,7 @@ import { loadViteAliases } from './vite-aliases';
 import { buildScopeMap, type PageIdentifierFn } from '../extractor/scope-map';
 import { applyDynamicKeys } from '../extractor/dynamic-keys';
 import {
+  resolveStrictExtractionConfig,
   runStrictExtraction,
   writeStrictExtractionReport,
   assertNoStrictExtractionErrors,
@@ -304,7 +305,8 @@ export function applyPostWalkAudits(
 
   // Always persist the structured report — observability primitive,
   // independent of severity. CI tooling can parse it without scraping.
-  writeStrictExtractionReport(defaultReportPath, strictReport);
+  const { reportPath } = resolveStrictExtractionConfig(sharedConfig.bundling?.strictExtraction, { defaultReportPath });
+  writeStrictExtractionReport(path.resolve(options.rootDir, reportPath), strictReport);
 
   // Surface every warn-level finding through the logger; let the assert
   // helper raise on errors (so the build aborts cleanly with all the

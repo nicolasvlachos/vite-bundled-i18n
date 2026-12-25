@@ -503,7 +503,7 @@ defineI18nConfig({
 
 The levels are `'off'`, `'warn'` and `'error'`, which fails the build. `strictExtraction: 'warn'` is short for the same level everywhere. Without the option, `scopeRegistration` and `orphanDynamic` warn and the other two are off. `orphanDynamic` also keeps warning with `mode: 'off'`, unless you turn it off itself.
 
-Every build writes the findings to `<generatedOutDir>/strict-extraction-report.json` for CI.
+Every build writes the findings to `<generatedOutDir>/strict-extraction-report.json` for CI. `reportPath` puts them elsewhere, relative to the project root.
 
 A page passes `scopeRegistration` in either of two ways:
 
@@ -1139,7 +1139,7 @@ Union of valid scope identifiers when `I18nScopeMap` is populated, or `string` w
 
 ## Testing
 
-Import from `vite-bundled-i18n/testing`. Synchronous, network-free, gate starts ready — designed for unit tests.
+Import from `vite-bundled-i18n/testing`. Synchronous, network-free, gate starts ready — designed for unit tests. Works with only React or only Vue installed. It is an ES module with top-level await, so `require()` can't load it.
 
 ### `createTestI18n(options)`
 
@@ -1158,7 +1158,15 @@ const i18n = createTestI18n({
 })
 ```
 
-Returns an `I18nInstance` with the seeded translations already installed via `addResources`. No `loadScope` / `loadAllDictionaries` calls are made, and `instance.gate.ready` starts `true`. Consumers of `<GateBoundary>` / `useGate()` render immediately.
+Returns an `I18nInstance` with the seeded translations already installed via `addResources`. It never makes a request: `loadScope`, `loadNamespaces` and `loadAllDictionaries` resolve right away, and `instance.gate.ready` stays `true`. Consumers of `<GateBoundary>` / `useGate()` render immediately.
+
+Every scope counts as loaded, so a component that calls `useI18n('products.show')` is `ready` on the first render, and changing the language makes no request either. To test a loading state, override that:
+
+```ts
+vi.spyOn(i18n, 'isScopeLoaded').mockReturnValue(false)
+```
+
+To test the requests themselves, use `createI18n()` with a mocked `fetch`.
 
 `passthroughMissing: false` is the test-strict mode: any `t()` on a key not seeded (and without an explicit fallback) throws instead of degrading to the key string. Useful for "I forgot to seed X" showing up as a hard failure rather than a silent miss.
 
